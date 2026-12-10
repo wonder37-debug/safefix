@@ -1,0 +1,4 @@
+# The sandbox image installs its dependencies without copying checkout files.
+**
+!Dockerfile
+!.dockerignore

@@ -1,0 +1,33 @@
+.env
+node_modules/
+dist/
+*.log
+
+# Python
+.venv/
+.venv-wsl/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+build/
+.safefix-runs/
+benchmarks/results/*/src/
+benchmarks/results/mock-pipeline-validation/
+
+# 本地开发指引
+CLAUDE.md
+
+# Claude Code 本地会话数据与 worktree 隔离区，绝不纳入仓库
+.claude/
+
+# IDE 本地配置
+.idea/
+
+# Qoder 本地会话数据与 git worktree 隔离区，不纳入仓库
+.qoder/
+.worktrees/
