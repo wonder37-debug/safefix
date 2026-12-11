@@ -62,12 +62,38 @@ def _fail(message: str) -> None:
     raise typer.Exit(code=1)
 
 
-def _latest_run_dir(base: Path = Path(".safefix-runs")) -> Path:
-    if base.is_dir():
-        candidates = [p for p in base.iterdir() if p.is_dir() and (p / "outcome.json").is_file()]
-        if candidates:
-            return max(candidates, key=lambda p: (p / "outcome.json").stat().st_mtime)
-    return base / "demo"
+def _discover_git_root(cwd: Path | None = None) -> Path | None:
+    """Walk up from cwd to find the enclosing Git repository root, if any."""
+    start = (cwd or Path.cwd()).resolve()
+    return next((path for path in (start, *start.parents) if (path / ".git").exists()), None)
+
+
+def _latest_run_dir(base: Path | None = None, *, cwd: Path | None = None) -> Path:
+    if base is not None:
+        search_roots = [base]
+        fallback = base / "demo"
+    else:
+        here = (cwd or Path.cwd()).resolve()
+        repo_root = _discover_git_root(here)
+        search_roots: list[Path] = []
+        if repo_root is not None:
+            search_roots.append(repo_root.parent / ".safefix-runs")
+            if repo_root != here:
+                search_roots.append(repo_root / ".safefix-runs")
+        search_roots.append(here / ".safefix-runs")
+        fallback = Path(".safefix-runs/demo")
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for root in search_roots:
+        resolved = root.resolve()
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        candidates.extend(p for p in resolved.iterdir() if p.is_dir() and (p / "outcome.json").is_file())
+    if candidates:
+        return max(candidates, key=lambda p: (p / "outcome.json").stat().st_mtime)
+    return fallback
 
 
 class ConsoleTrace:
@@ -174,8 +200,7 @@ def fix(
         _fail("use `safefix demo` for the demonstration mode")
     if repo is None:
         # Walk up from the cwd so runs work from a repo root OR a subdirectory.
-        cwd = Path.cwd()
-        root = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), None)
+        root = _discover_git_root()
         if root is None:
             _fail("run inside a Git repository or provide --repo")
         repo = str(root)

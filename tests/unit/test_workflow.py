@@ -440,11 +440,28 @@ async def test_sandbox_unavailable_during_replay_keeps_candidate_and_usage(
     assert "[REDACTED]" in saved_report
 
 
-def test_select_feedback_classifier_switches_between_pytest_and_jest():
+def test_select_feedback_classifier_switches_by_command_entrypoint():
     from safefix.feedback.jest_parser import JestParser
     from safefix.feedback.pytest_parser import PytestParser
     from safefix.repair.workflow import _select_feedback_classifier
 
-    assert isinstance(_select_feedback_classifier("python -m pytest -q", None)._parser, PytestParser)
-    assert isinstance(_select_feedback_classifier("npx jest --runInBand", None)._parser, JestParser)
+    for cmd in (
+        "python -m pytest -q",
+        "python -m pytest -k jest -q",
+        "pytest tests/test_jest.py",
+        "pytest -k 'npm test'",
+    ):
+        assert isinstance(_select_feedback_classifier(cmd, None)._parser, PytestParser), cmd
+
+    for cmd in (
+        "jest",
+        "./node_modules/.bin/jest --ci",
+        "npx jest --runInBand",
+        "NODE_ENV=test npm test",
+        "npm run test",
+        "yarn test",
+        "pnpm jest",
+    ):
+        assert isinstance(_select_feedback_classifier(cmd, None)._parser, JestParser), cmd
+
     assert isinstance(_select_feedback_classifier("python -m pytest", "npm test")._parser, JestParser)

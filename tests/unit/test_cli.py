@@ -1,6 +1,7 @@
 """CLI contract tests (Typer CliRunner, offline)."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -359,3 +360,47 @@ def test_fix_sandbox_unavailable_does_not_duplicate_docker_advice(tmp_path, monk
     )
     assert result.exit_code == 2
     assert " ".join(result.output.split()).count("docker build -t safefix-sandbox:latest") == 1
+
+
+def test_ui_discovery_from_repo_root_and_subdir_finds_sibling_fix_run(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+
+    repo = tmp_path / "project"
+    sub = repo / "src" / "pkg"
+    (repo / ".git").mkdir(parents=True)
+    sub.mkdir(parents=True)
+    sibling_run = tmp_path / ".safefix-runs" / "fix-abc123"
+    sibling_run.mkdir(parents=True)
+    (sibling_run / "outcome.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    assert cli_mod._latest_run_dir() == sibling_run
+
+    monkeypatch.chdir(sub)
+    assert cli_mod._latest_run_dir() == sibling_run
+
+
+def test_ui_discovery_supports_legacy_demo_and_explicit_run_dir(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import types
+
+    legacy = tmp_path / ".safefix-runs" / "demo"
+    legacy.mkdir(parents=True)
+    (legacy / "outcome.json").write_text("{}", encoding="utf-8")
+    explicit = tmp_path / "custom-run"
+    explicit.mkdir()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(sys.modules, "streamlit", types.ModuleType("streamlit"))
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: launched.append(cmd))
+
+    res_default = runner.invoke(app, ["ui"])
+    assert res_default.exit_code == 0, res_default.output
+    assert Path(launched[-1][-1]).resolve() == legacy.resolve()
+
+    res_explicit = runner.invoke(app, ["ui", "--run-dir", str(explicit)])
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert Path(launched[-1][-1]).resolve() == explicit.resolve()

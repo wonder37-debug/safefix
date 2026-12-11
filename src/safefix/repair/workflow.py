@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,12 +75,48 @@ class ExecSummary(BaseModel):
     failed_nodeids: list[str] = Field(default_factory=list)
 
 
-_JEST_CMD_RE = re.compile(r"(?i)(?:^|\s)(?:jest|npx\s+jest|npm\s+test|yarn\s+test|pnpm\s+test)(?:\s|$)")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_JS_RUNNERS = {"npm", "npx", "yarn", "pnpm"}
+
+
+def _is_jest_entrypoint(command: str) -> bool:
+    """Detect Jest strictly from the command executable / subcommand entry point.
+
+    Note: current baseline reproduction and independent verification acceptance
+    scope is pytest (``run_pytest``); this selector only routes agent-loop test
+    feedback parsing when a Jest command is explicitly configured.
+    """
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        tokens = command.split()
+    i = 0
+    while i < len(tokens) and _ENV_ASSIGN_RE.match(tokens[i]):
+        i += 1
+    if i >= len(tokens):
+        return False
+    exe = tokens[i].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    rest = [t.lower() for t in tokens[i + 1 :]]
+    if exe in ("env",) and rest:
+        return _is_jest_entrypoint(" ".join(tokens[i + 1 :]))
+    if exe == "jest":
+        return True
+    if exe in _JS_RUNNERS and rest:
+        if rest[0] in ("jest", "test"):
+            return True
+        if rest[0] == "run" and len(rest) >= 2 and rest[1] in ("test", "jest"):
+            return True
+    return False
 
 
 def _select_feedback_classifier(test_command: str, repro_command: str | None) -> FeedbackClassifier:
+    """Pick the feedback parser from the test command's actual entry point.
+
+    Baseline/verifier acceptance currently targets pytest repositories; Jest
+    parsing is only enabled when the configured command invokes Jest directly.
+    """
     cmd = repro_command or test_command
-    if _JEST_CMD_RE.search(cmd):
+    if _is_jest_entrypoint(cmd):
         return FeedbackClassifier(JestParser())
     return FeedbackClassifier(PytestParser())
 
