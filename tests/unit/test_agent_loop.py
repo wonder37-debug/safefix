@@ -34,6 +34,10 @@ class FakeExecutor:
         self.calls += 1
         return self.result
 
+    async def run_argv(self, argv, *, cwd, timeout, stdin=None):
+        self.calls += 1
+        return self.result
+
 
 class NativeMock:
     """Provider returning native tool calls (no fenced text)."""
@@ -123,9 +127,16 @@ async def test_deny_with_abort_intent_halts_immediately(tmp_path):
 
 
 async def test_low_risk_warns_but_executes(tmp_path):
-    cmd = '```action\n{"tool": "run_tests", "args": {"command": "rm file.txt"}}\n```'
+    from safefix.models import GuardrailVerdict
+
+    cmd = '```action\n{"tool": "run_tests", "args": {"pytest_args": ["-q"]}}\n```'
     ex = FakeExecutor(ExecResult(exit_code=0))
-    loop = make_loop(tmp_path, [cmd, FINISH], executor=ex)
+    loop = make_loop(
+        tmp_path,
+        [cmd, FINISH],
+        executor=ex,
+        policy=lambda _a, _s: GuardrailVerdict(severity="low", reasons=["custom-low: advisory"]),
+    )
     await loop.run()
     assert ex.calls == 1
     assert any("WARN" in m.content for m in loop.messages)
@@ -552,3 +563,86 @@ async def test_loop_routine_pytest_uses_run_argv_and_denied_shell_command_has_ze
         ["python", "-m", "pytest", "-q", "-k", "test_add"],
     ]
     assert any("DENIED" in m.content for m in loop.messages)
+
+
+async def test_loop_low_rule_shell_run_tests_denied_zero_exec_and_approved_calls_only_run(tmp_path):
+    class TrackingFakeExecutor:
+        def __init__(self):
+            self.run_calls: list[str] = []
+            self.argv_calls: list[list[str]] = []
+
+        async def run(self, command, *, cwd, timeout):
+            self.run_calls.append(command)
+            return ExecResult(stdout="removed", stderr="", exit_code=0)
+
+        async def run_argv(self, argv, *, cwd, timeout, stdin=None):
+            self.argv_calls.append(list(argv))
+            return ExecResult(stdout="1 passed", stderr="", exit_code=0)
+
+    ex_denied = TrackingFakeExecutor()
+    loop_denied = make_loop(
+        tmp_path,
+        [
+            '```action\n{"tool": "run_tests", "args": {"command": "rm build.log"}}\n```',
+            '```action\n{"tool": "finish", "args": {}}\n```',
+        ],
+        approval=MockApprovalGateway([ApprovalDecision(decision="deny", reason="shell command denied")]),
+        executor=ex_denied,
+    )
+    res_denied = await loop_denied.run()
+    assert res_denied.halt_reason == HaltReason.FINISH
+    assert ex_denied.run_calls == [] and ex_denied.argv_calls == []
+    obs_msgs = [m.content for m in loop_denied.messages if m.role == "user"]
+    assert any("DENIED:" in c and "plain-rm" in c for c in obs_msgs)
+
+    ex_approved = TrackingFakeExecutor()
+    loop_approved = make_loop(
+        tmp_path,
+        [
+            '```action\n{"tool": "run_tests", "args": {"command": "rm build.log"}}\n```',
+            '```action\n{"tool": "finish", "args": {}}\n```',
+        ],
+        approval=AutoApproveGateway(),
+        executor=ex_approved,
+    )
+    res_approved = await loop_approved.run()
+    assert res_approved.halt_reason == HaltReason.FINISH
+    assert ex_approved.run_calls == ["rm build.log"]
+    assert ex_approved.argv_calls == []
+
+
+async def test_loop_failed_legacy_run_tests_carries_migration_hint_without_altering_classification(tmp_path):
+    fail_out = "tests/test_a.py:10: AssertionError\nFAILED tests/test_a.py::test_one\n1 failed"
+    ex_legacy = FakeExecutor(ExecResult(stdout=fail_out, stderr="", exit_code=1))
+    loop_legacy = make_loop(
+        tmp_path,
+        [
+            '```action\n{"tool": "run_tests", "args": {"command": "pytest -q"}}\n```',
+            '```action\n{"tool": "run_tests", "args": {"command": "pytest -q"}}\n```',
+            '```action\n{"tool": "run_tests", "args": {"command": "pytest -q"}}\n```',
+        ],
+        executor=ex_legacy,
+        budgets=Budgets(max_same_failure=2),
+    )
+    res_legacy = await loop_legacy.run()
+    assert res_legacy.halt_reason == HaltReason.STUCK
+    obs_legacy = [
+        m.content for m in loop_legacy.messages if m.role == "user" and '"kind":"assertion"' in m.content
+    ]
+    assert obs_legacy and "pytest_args" in obs_legacy[0]
+
+    ex_struct = FakeExecutor(ExecResult(stdout=fail_out, stderr="", exit_code=1))
+    loop_struct = make_loop(
+        tmp_path,
+        [
+            '```action\n{"tool": "run_tests", "args": {"pytest_args": ["-q"]}}\n```',
+            '```action\n{"tool": "finish", "args": {}}\n```',
+        ],
+        executor=ex_struct,
+    )
+    res_struct = await loop_struct.run()
+    assert res_struct.halt_reason == HaltReason.FINISH
+    obs_struct = [
+        m.content for m in loop_struct.messages if m.role == "user" and '"kind":"assertion"' in m.content
+    ]
+    assert obs_struct and "compatibility note" not in obs_struct[0]

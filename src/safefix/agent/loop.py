@@ -277,7 +277,11 @@ class AgentLoop:
                 )
             steps += 1
 
-            if action.tool == "run_tests" and not obs.ok:
+            if (
+                action.tool == "run_tests"
+                and not obs.ok
+                and (obs.exit_code is not None or obs.error == "timeout")
+            ):
                 fb = deps.feedback.parse(obs)
                 loc = f"{fb.location.file}:{fb.location.line}" if fb.location else ""
                 key = f"{fb.kind.value}|{','.join(sorted(fb.failed_tests))}|{loc}"
@@ -286,7 +290,10 @@ class AgentLoop:
                 else:
                     same_count = 1
                     last_fail_key = key
-                self._append_tool_result(native_calls, fb.model_dump_json(), warn=low_warn)
+                payload_text = fb.model_dump_json()
+                if obs.content:
+                    payload_text = f"{payload_text}\n{obs.content}"
+                self._append_tool_result(native_calls, payload_text, warn=low_warn)
                 self._emit("observation", fb.model_dump())
                 if same_count >= deps.budgets.max_same_failure:
                     return self._halt(HaltReason.STUCK, snapshot(HaltReason.STUCK), key=key)

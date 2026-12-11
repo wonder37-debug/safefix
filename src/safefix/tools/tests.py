@@ -2,30 +2,51 @@
 
 Routine pytest invocations run directly via ``executor.run_argv`` (no shell).
 Legacy ``command`` strings remain supported for backward compatibility:
-- plain pytest commands (no shell syntax) automatically route through ``run_argv``;
+- plain pytest commands (no shell syntax or unquoted expansion) automatically
+  route through ``run_argv``;
 - commands requiring shell semantics execute via ``executor.run`` after explicit
   policy/approval gating.
+
+Both ``security.policy.assess`` and ``RunTestsTool.execute`` share
+``resolve_run_tests_execution`` so approval gating and dispatch always agree.
 """
 
 from __future__ import annotations
 
 import shlex
+from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from safefix.models import Observation
 from safefix.tools.registry import ToolContext
 
-_UNQUOTED_SHELL_CHARS = frozenset(";|&<>(){}\n\r#$`")
+_UNQUOTED_SHELL_CHARS = frozenset(";|&<>(){}\n\r#$`*?[]~")
 _MIGRATION_HINT = (
     "compatibility note: legacy 'command' string was used; prefer structured "
     "pytest_args=[...] for routine pytest runs."
 )
 
 
+@dataclass(frozen=True)
+class RunTestsPlan:
+    mode: Literal["argv", "shell"]
+    argv: list[str] | None = None
+    command: str | None = None
+    is_legacy: bool = False
+
+
 def parse_strict_pytest_argv(command: str) -> list[str] | None:
-    """Return canonical ``['python', '-m', 'pytest', ...]`` if *command* is a
-    strict, shell-free pytest invocation; otherwise return ``None``.
+    """Return an argv list if *command* is a strict, shell-free pytest
+    invocation; otherwise return ``None``.
+
+    Rejects unquoted shell metacharacters and path/tilde expansion syntax
+    (``*``, ``?``, ``[``, ``]``, ``~``) while keeping quoted or escaped
+    patterns literal. Preserves an explicit ``python`` vs ``python3``
+    interpreter choice; other custom interpreter paths return ``None`` so
+    they route through the approved shell path instead of silently
+    substituting ``python``.
     """
     if not command or not command.strip() or "\x00" in command:
         return None
@@ -79,8 +100,28 @@ def parse_strict_pytest_argv(command: str) -> list[str] | None:
         and tokens[1] == "-m"
         and tokens[2] == "pytest"
     ):
-        return ["python", "-m", "pytest", *tokens[3:]]
+        return [tokens[0], "-m", "pytest", *tokens[3:]]
     return None
+
+
+def resolve_run_tests_execution(
+    pytest_args: list[str] | None = None,
+    command: str | None = None,
+) -> RunTestsPlan:
+    """Single source of truth deciding whether a ``run_tests`` call uses
+    ``run_argv`` (shell-free) or ``run`` (shell-routed, requires approval).
+    """
+    if pytest_args is not None and command is None:
+        return RunTestsPlan(
+            mode="argv",
+            argv=["python", "-m", "pytest", *pytest_args],
+            is_legacy=False,
+        )
+    cmd = "" if command is None else str(command)
+    argv = parse_strict_pytest_argv(cmd)
+    if argv is not None:
+        return RunTestsPlan(mode="argv", argv=argv, command=cmd, is_legacy=True)
+    return RunTestsPlan(mode="shell", command=cmd, is_legacy=True)
 
 
 class RunTestsArgs(BaseModel):
@@ -125,23 +166,25 @@ class RunTestsTool:
                 ok=False,
                 error="no execution backend configured; run_tests requires a sandbox executor",
             )
-        run_argv = getattr(ctx.executor, "run_argv", None)
-        migration_note: str | None = None
+        plan = resolve_run_tests_execution(pytest_args=args.pytest_args, command=args.command)
+        migration_note = _MIGRATION_HINT if plan.is_legacy else None
 
-        if args.pytest_args is not None:
-            argv = ["python", "-m", "pytest", *args.pytest_args]
-            if callable(run_argv):
-                result = await run_argv(argv, cwd=ctx.workspace, timeout=args.timeout)
-            else:
-                result = await ctx.executor.run(shlex.join(argv), cwd=ctx.workspace, timeout=args.timeout)
+        if plan.mode == "argv":
+            assert plan.argv is not None
+            run_argv = getattr(ctx.executor, "run_argv", None)
+            if not callable(run_argv):
+                return Observation(
+                    ok=False,
+                    error=(
+                        "configured execution backend does not support run_argv; "
+                        "refusing to fall back to shell execution for routine pytest"
+                    ),
+                    content=migration_note,
+                )
+            result = await run_argv(plan.argv, cwd=ctx.workspace, timeout=args.timeout)
         else:
-            assert args.command is not None
-            migration_note = _MIGRATION_HINT
-            argv = parse_strict_pytest_argv(args.command)
-            if argv is not None and callable(run_argv):
-                result = await run_argv(argv, cwd=ctx.workspace, timeout=args.timeout)
-            else:
-                result = await ctx.executor.run(args.command, cwd=ctx.workspace, timeout=args.timeout)
+            assert plan.command is not None
+            result = await ctx.executor.run(plan.command, cwd=ctx.workspace, timeout=args.timeout)
 
         return Observation(
             ok=result.exit_code == 0 and not result.timed_out,

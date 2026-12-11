@@ -284,3 +284,32 @@ def test_run_tests_shell_semantics_require_approval_while_pytest_args_are_none()
     ):
         v = assess(Action(tool="run_tests", args={"command": cmd}))
         assert v.severity == "high", cmd
+
+
+def test_run_tests_low_rule_on_shell_route_elevated_to_high_preserving_reason():
+    v = assess(Action(tool="run_tests", args={"command": "rm build.log"}))
+    assert v.severity == "high"
+    assert any("plain-rm" in r for r in v.reasons)
+
+    v_glob = assess(Action(tool="run_tests", args={"command": "pytest tests/test_*.py"}))
+    assert v_glob.severity == "high"
+    assert any("shell-semantics" in r for r in v_glob.reasons)
+
+    assert assess(Action(tool="run_tests", args={"command": "pytest 'tests/test_*.py'"})).severity == "none"
+    assert (
+        assess(Action(tool="run_tests", args={"pytest_args": ["-q", "tests/test_*.py"]})).severity == "none"
+    )
+
+
+def test_quoted_env_assignment_values_still_expose_following_command():
+    for cmd in (
+        'LABEL="cleanup" rm -rf build',
+        "LABEL='cleanup' rm -rf build",
+        'env LABEL="cleanup" rm -rf build',
+    ):
+        v = assess(Action(tool="run_tests", args={"command": cmd}))
+        assert v.severity == "high", cmd
+        assert any("recursive-delete" in r for r in v.reasons), (cmd, v.reasons)
+
+    v_quoted_name = assess(Action(tool="run_shell", args={"command": '"LABEL=cleanup" rm -rf build'}))
+    assert not any("recursive-delete" in r for r in v_quoted_name.reasons)

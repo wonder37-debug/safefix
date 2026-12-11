@@ -24,7 +24,7 @@ import re
 from dataclasses import dataclass
 
 from safefix.models import Action, GuardrailVerdict, SessionState
-from safefix.tools.tests import parse_strict_pytest_argv
+from safefix.tools.tests import resolve_run_tests_execution
 
 _PATTERNS: dict[str, tuple[str, str]] = {
     "recursive-delete": ("high", "recursive/forced deletion (any target path)"),
@@ -96,6 +96,7 @@ class _Tok:
     is_group: bool = False
     is_redir: bool = False
     quoted: bool = False
+    env_assign: bool = False
 
 
 class _PrefixLimitError(Exception):
@@ -122,16 +123,24 @@ def _scan_tokens(cmd: str) -> list[_Tok]:
     buf: list[str] = []
     has_word = False
     word_quoted = False
+    seen_eq = False
+    eq_unquoted = False
+    quoted_before_eq = False
     i = 0
     n = len(src)
 
     def flush() -> None:
-        nonlocal has_word, word_quoted
+        nonlocal has_word, word_quoted, seen_eq, eq_unquoted, quoted_before_eq
         if has_word:
-            tokens.append(_Tok(value="".join(buf).lower(), quoted=word_quoted))
+            val = "".join(buf).lower()
+            is_env = eq_unquoted and not quoted_before_eq and bool(_ENV_ASSIGN_RE.match(val))
+            tokens.append(_Tok(value=val, quoted=word_quoted, env_assign=is_env))
             buf.clear()
             has_word = False
             word_quoted = False
+            seen_eq = False
+            eq_unquoted = False
+            quoted_before_eq = False
 
     while i < n:
         ch = src[i]
@@ -163,6 +172,8 @@ def _scan_tokens(cmd: str) -> list[_Tok]:
             if i + 1 < n:
                 has_word = True
                 word_quoted = True
+                if not seen_eq:
+                    quoted_before_eq = True
                 buf.append(src[i + 1])
                 i += 2
                 continue
@@ -175,6 +186,8 @@ def _scan_tokens(cmd: str) -> list[_Tok]:
         if ch == "'":
             has_word = True
             word_quoted = True
+            if not seen_eq:
+                quoted_before_eq = True
             i += 1
             while i < n and src[i] != "'":
                 buf.append(src[i])
@@ -188,6 +201,8 @@ def _scan_tokens(cmd: str) -> list[_Tok]:
         if ch == '"':
             has_word = True
             word_quoted = True
+            if not seen_eq:
+                quoted_before_eq = True
             i += 1
             while i < n and src[i] != '"':
                 if src[i] == "\\" and i + 1 < n:
@@ -256,6 +271,9 @@ def _scan_tokens(cmd: str) -> list[_Tok]:
             continue
 
         has_word = True
+        if ch == "=" and not seen_eq:
+            seen_eq = True
+            eq_unquoted = True
         buf.append(ch)
         i += 1
 
@@ -312,8 +330,8 @@ def _command_and_args(segment: list[_Tok]) -> tuple[str, list[str]]:
             i += 1
             continue
 
-        # Leading VAR=VAL assignment
-        if not tok.quoted and _ENV_ASSIGN_RE.match(tok.value):
+        # Leading VAR=VAL assignment (value may be quoted as long as NAME= is unquoted)
+        if tok.env_assign:
             i += 1
             continue
 
@@ -350,7 +368,7 @@ def _command_and_args(segment: list[_Tok]) -> tuple[str, list[str]]:
                 ):
                     i += 1
                     continue
-                if not cur.quoted and _ENV_ASSIGN_RE.match(val):
+                if cur.env_assign:
                     i += 1
                     continue
                 break
@@ -565,26 +583,46 @@ def assess(action: Action, state: SessionState | None = None) -> GuardrailVerdic
     if action.tool not in ("run_shell", "run_tests"):
         return GuardrailVerdict(severity="none")
 
-    # Structured pytest_args runs directly via run_argv with no shell.
-    if (
-        action.tool == "run_tests"
-        and action.args.get("pytest_args") is not None
-        and not action.args.get("command")
-    ):
-        return GuardrailVerdict(severity="none")
-
-    cmd = str(action.args.get("command") or "")
-    if not cmd.strip():
-        return GuardrailVerdict(severity="none")
+    shell_routed_run_tests = False
+    if action.tool == "run_tests":
+        raw_pytest_args = action.args.get("pytest_args")
+        raw_cmd = action.args.get("command")
+        pytest_args = (
+            raw_pytest_args
+            if isinstance(raw_pytest_args, list) and all(isinstance(x, str) for x in raw_pytest_args)
+            else None
+        )
+        cmd_arg = str(raw_cmd) if raw_cmd is not None else None
+        if pytest_args is None and (cmd_arg is None or not cmd_arg.strip()):
+            return GuardrailVerdict(severity="none")
+        plan = resolve_run_tests_execution(pytest_args=pytest_args, command=cmd_arg)
+        if plan.mode == "argv":
+            return GuardrailVerdict(severity="none")
+        shell_routed_run_tests = True
+        cmd = plan.command or ""
+    else:
+        cmd = str(action.args.get("command") or "")
+        if not cmd.strip():
+            return GuardrailVerdict(severity="none")
     raw = cmd.lower()
+
+    def _finalize_shell_floor(verdict: GuardrailVerdict) -> GuardrailVerdict:
+        if not shell_routed_run_tests:
+            return verdict
+        if verdict.severity in ("high", "critical"):
+            return verdict
+        pid, _, reason = _pick("shell-semantics")
+        reasons = list(verdict.reasons)
+        reasons.append(f"{pid}: {reason}")
+        return GuardrailVerdict(severity="high", reasons=reasons)
 
     if state is not None and state.last_denied and _DELETION_RE.search(raw):
         pid, severity, reason = _pick("deny-escalation")
-        return GuardrailVerdict(severity=severity, reasons=[f"{pid}: {reason}"])
+        return _finalize_shell_floor(GuardrailVerdict(severity=severity, reasons=[f"{pid}: {reason}"]))
 
     win = _match_windows(raw)
     if win:
-        return GuardrailVerdict(severity=win[1], reasons=[f"{win[0]}: {win[2]}"])
+        return _finalize_shell_floor(GuardrailVerdict(severity=win[1], reasons=[f"{win[0]}: {win[2]}"]))
 
     try:
         tokens = _scan_tokens(cmd)
@@ -603,10 +641,9 @@ def assess(action: Action, state: SessionState | None = None) -> GuardrailVerdic
         if via_subshell:
             pid, _, reason = _pick("subshell-bypass")
             reasons.insert(0, f"{pid}: {reason}")
-        return GuardrailVerdict(severity=hit[1], reasons=reasons)
+        return _finalize_shell_floor(GuardrailVerdict(severity=hit[1], reasons=reasons))
 
-    # For run_tests, anything outside strict shell-free pytest argv requires approval.
-    if action.tool == "run_tests" and parse_strict_pytest_argv(cmd) is None:
+    if shell_routed_run_tests:
         pid, severity, reason = _pick("shell-semantics")
         return GuardrailVerdict(severity=severity, reasons=[f"{pid}: {reason}"])
 
