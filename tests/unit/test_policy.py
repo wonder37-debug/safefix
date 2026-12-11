@@ -152,3 +152,32 @@ def test_pytest_truncate_filter_not_false_positive():
     assert assess(Action(tool="run_tests", args={"command": "pytest -k test_truncate"})).severity == "none"
     v = assess(shell("psql -c 'truncate table users'"))
     assert v.severity == "high" and "db-destroy" in ids(v)
+
+
+def test_rm_options_scoped_to_rm_segment_only():
+    v = assess(shell("grep -rvf patterns . ; rm build.log"))
+    assert v.severity == "low" and "plain-rm" in ids(v)
+
+    v_high = assess(shell("grep -rvf patterns . ; rm -rf build"))
+    assert v_high.severity == "high" and "recursive-delete" in ids(v_high)
+
+
+def test_rm_combined_single_indicator_flags_still_warn_low():
+    for cmd in ("rm -fv build.log", "rm -rv build"):
+        v = assess(shell(cmd))
+        assert v.severity == "low" and "plain-rm" in ids(v), cmd
+
+
+def test_qualified_executable_paths_detected():
+    v_db = assess(shell("/usr/bin/psql -c 'TRUNCATE users'"))
+    assert v_db.severity == "high" and "db-destroy" in ids(v_db)
+
+    v_rm = assess(shell("/bin/rm -fr /tmp/x"))
+    assert v_rm.severity == "high" and "recursive-delete" in ids(v_rm)
+
+
+def test_pytest_selector_args_with_rm_or_truncate_are_none():
+    assert (
+        assess(Action(tool="run_tests", args={"command": 'python -m pytest -k "truncate or rm"'})).severity
+        == "none"
+    )

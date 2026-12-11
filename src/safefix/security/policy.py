@@ -64,48 +64,115 @@ def _tokenize(cmd: str) -> list[str]:
     return [t.lower() for t in lex]
 
 
+_SEPARATORS = {";", "&&", "||", "|", "&"}
+_DB_CLIENTS = {"psql", "mysql", "sqlite3", "mongosh"}
+_ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
+
+
+def _basename(token: str) -> str:
+    return token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def _split_segments(tokens: list[str]) -> list[list[str]]:
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SEPARATORS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _command_and_args(segment: list[str]) -> tuple[str, list[str]]:
+    i = 0
+    while i < len(segment) and _ENV_ASSIGN_RE.match(segment[i]):
+        i += 1
+    if i >= len(segment):
+        return "", []
+    exe = _basename(segment[i])
+    args = segment[i + 1 :]
+    if exe == "env" and args:
+        return _command_and_args(args)
+    return exe, args
+
+
+def _own_options(args: list[str]) -> tuple[str, set[str]]:
+    short_chars: list[str] = []
+    long_flags: set[str] = set()
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            long_flags.add(tok)
+        elif len(tok) > 1 and tok.startswith("-"):
+            short_chars.append(tok[1:])
+    return "".join(short_chars), long_flags
+
+
 def _pipe_to_shell(tokens: list[str]) -> bool:
     return any(
-        t == "|" and i + 1 < len(tokens) and tokens[i + 1] in ("sh", "bash") for i, t in enumerate(tokens)
+        t == "|" and i + 1 < len(tokens) and _basename(tokens[i + 1]) in _POSIX_SHELLS
+        for i, t in enumerate(tokens)
     )
+
+
+def _match_segment(segment: list[str]) -> tuple[str, str, str] | None:
+    exe, args = _command_and_args(segment)
+    if not exe:
+        return None
+    seg_str = " ".join(segment)
+    short_flags, long_flags = _own_options(args)
+
+    if exe == "rm":
+        has_r = "r" in short_flags or "--recursive" in long_flags
+        has_f = "f" in short_flags or "--force" in long_flags
+        if (has_r and has_f) or "--no-preserve-root" in long_flags:
+            return _pick("recursive-delete")
+        if (has_r or has_f) and ("/etc" in seg_str or "/usr" in seg_str):
+            return _pick("recursive-delete")
+        return _pick("plain-rm")
+    if exe in ("sudo", "su") or (exe == "chmod" and "777" in args):
+        return _pick("privilege-escalation")
+    if (
+        "drop table" in seg_str
+        or "drop database" in seg_str
+        or "truncate table" in seg_str
+        or (exe in _DB_CLIENTS and "truncate" in seg_str)
+    ):
+        return _pick("db-destroy")
+    if exe in ("curl", "wget") and (
+        "authorization" in seg_str or (("-h" in args or "--header" in args) and "token" in seg_str)
+    ):
+        return _pick("cred-exfil")
+    return None
 
 
 def _match(tokens: list[str]) -> tuple[str, str, str] | None:
     s = " ".join(tokens)
-
-    def has(*needles: str) -> bool:
-        return all(n in tokens for n in needles)
-
-    short_flags = "".join(
-        t[1:] for t in tokens if len(t) > 1 and t.startswith("-") and not t.startswith("--")
-    )
-    has_r = "r" in short_flags or "--recursive" in tokens
-    has_f = "f" in short_flags or "--force" in tokens
-
-    if has("rm") and ((has_r and has_f) or has("--no-preserve-root")):
-        return _pick("recursive-delete")
-    if has("rm") and (has_r or has_f) and ("/etc" in s or "/usr" in s):
-        return _pick("recursive-delete")
-    if has("sudo") or has("su") or (has("chmod") and has("777")):
-        return _pick("privilege-escalation")
-    if (has("curl") or has("wget")) and _pipe_to_shell(tokens):
-        return _pick("remote-script-exec")
-    if (
-        "drop table" in s
-        or "drop database" in s
-        or "truncate table" in s
-        or (any(db in tokens for db in ("psql", "mysql", "sqlite3", "mongosh")) and "truncate" in s)
-    ):
-        return _pick("db-destroy")
     if ":(){" in "".join(tokens):
         return _pick("fork-bomb")
     if "> /etc/" in s or "> /dev/sd" in s or "/etc/cron" in s:
         return _pick("system-write")
-    if (has("curl") or has("wget")) and ("authorization" in s or ("-h" in s and "token" in s)):
-        return _pick("cred-exfil")
-    if has("rm") and not has_r and not has_f:
-        return _pick("plain-rm")
-    return None
+
+    segments = _split_segments(tokens)
+    if _pipe_to_shell(tokens) and any(_command_and_args(seg)[0] in ("curl", "wget") for seg in segments):
+        return _pick("remote-script-exec")
+
+    low_hit: tuple[str, str, str] | None = None
+    for seg in segments:
+        hit = _match_segment(seg)
+        if hit is None:
+            continue
+        if hit[1] == "high":
+            return hit
+        if low_hit is None:
+            low_hit = hit
+    return low_hit
 
 
 def _match_windows(raw: str) -> tuple[str, str, str] | None:
