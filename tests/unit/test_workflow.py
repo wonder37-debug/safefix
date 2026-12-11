@@ -438,3 +438,13 @@ async def test_sandbox_unavailable_during_replay_keeps_candidate_and_usage(
     assert json.loads(saved_report)["llm_calls"] == 2
     assert diagnostic_marker not in saved_report
     assert "[REDACTED]" in saved_report
+
+
+def test_select_feedback_classifier_switches_between_pytest_and_jest():
+    from safefix.feedback.jest_parser import JestParser
+    from safefix.feedback.pytest_parser import PytestParser
+    from safefix.repair.workflow import _select_feedback_classifier
+
+    assert isinstance(_select_feedback_classifier("python -m pytest -q", None)._parser, PytestParser)
+    assert isinstance(_select_feedback_classifier("npx jest --runInBand", None)._parser, JestParser)
+    assert isinstance(_select_feedback_classifier("python -m pytest", "npm test")._parser, JestParser)

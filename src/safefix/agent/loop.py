@@ -15,6 +15,7 @@ no network — the grading property of the original harness is preserved.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -40,6 +41,25 @@ from safefix.security.policy import assess as default_policy
 from safefix.tools.registry import ToolContext, ToolRegistry
 
 PolicyFn = Callable[[Action, SessionState | None], GuardrailVerdict]
+
+_FINISH_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "finish",
+        "description": "Declare that the repair is complete and ready for independent verification.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+}
+
+
+def _accepts_tools(complete_fn: Callable) -> bool:
+    try:
+        sig = inspect.signature(complete_fn)
+    except (TypeError, ValueError):
+        return False
+    return "tools" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 @dataclass
@@ -132,8 +152,14 @@ class AgentLoop:
             llm_calls += 1
             # remaining wall-clock budget bounds IN-FLIGHT calls
             remaining = deps.budgets.max_wall_seconds - (deps.monotonic() - start)
+            tool_schemas = [*deps.registry.schemas(), _FINISH_SCHEMA]
+            call = (
+                deps.llm.complete(self.messages, tools=tool_schemas)
+                if _accepts_tools(deps.llm.complete)
+                else deps.llm.complete(self.messages)
+            )
             try:
-                resp = await asyncio.wait_for(deps.llm.complete(self.messages), timeout=max(remaining, 0.001))
+                resp = await asyncio.wait_for(call, timeout=max(remaining, 0.001))
             except TimeoutError:
                 return self._halt(
                     HaltReason.BUDGET_EXCEEDED, snapshot(HaltReason.BUDGET_EXCEEDED), budget="wall_seconds"

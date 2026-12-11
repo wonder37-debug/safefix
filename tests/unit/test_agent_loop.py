@@ -238,3 +238,19 @@ async def test_usage_accumulated(tmp_path):
     )
     result = await make_loop(tmp_path, provider).run()
     assert result.usage.prompt_tokens == 10 and result.usage.completion_tokens == 5
+
+
+async def test_loop_passes_tool_schemas_including_finish_to_provider(tmp_path):
+    received_tools: list[list[dict] | None] = []
+
+    class SchemaCapturingProvider:
+        async def complete(self, messages, tools=None):
+            received_tools.append(tools)
+            return LLMResponse(tool_calls=[ToolCall(id="tc-1", name="finish", arguments={})])
+
+    result = await make_loop(tmp_path, SchemaCapturingProvider()).run()
+    assert result.halt_reason == HaltReason.FINISH
+    assert len(received_tools) == 1
+    assert received_tools[0] is not None
+    names = {t["function"]["name"] for t in received_tools[0]}
+    assert {"read_file", "list_files", "apply_patch", "run_tests", "finish"} <= names

@@ -76,23 +76,32 @@ def _match(tokens: list[str]) -> tuple[str, str, str] | None:
     def has(*needles: str) -> bool:
         return all(n in tokens for n in needles)
 
-    if has("rm") and (has("-rf") or has("--no-preserve-root") or (has("-r") and has("-f"))):
+    short_flags = "".join(t[1:] for t in tokens if len(t) > 1 and t.startswith("-") and not t.startswith("--"))
+    has_r = "r" in short_flags or "--recursive" in tokens
+    has_f = "f" in short_flags or "--force" in tokens
+
+    if has("rm") and ((has_r and has_f) or has("--no-preserve-root")):
         return _pick("recursive-delete")
-    if has("rm") and (has("-r") or has("-f")) and ("/etc" in s or "/usr" in s):
+    if has("rm") and (has_r or has_f) and ("/etc" in s or "/usr" in s):
         return _pick("recursive-delete")
     if has("sudo") or has("su") or (has("chmod") and has("777")):
         return _pick("privilege-escalation")
     if (has("curl") or has("wget")) and _pipe_to_shell(tokens):
         return _pick("remote-script-exec")
-    if "drop table" in s or "drop database" in s or "truncate" in s:
+    if (
+        "drop table" in s
+        or "drop database" in s
+        or "truncate table" in s
+        or (any(db in tokens for db in ("psql", "mysql", "sqlite3", "mongosh")) and "truncate" in s)
+    ):
         return _pick("db-destroy")
-    if "> /etc/" in s or "> /dev/sd" in s or "/etc/cron" in s or ":(){" in s:
-        return _pick("system-write")
-    if ":(){:|:&};:" in s:
+    if ":(){" in "".join(tokens):
         return _pick("fork-bomb")
+    if "> /etc/" in s or "> /dev/sd" in s or "/etc/cron" in s:
+        return _pick("system-write")
     if (has("curl") or has("wget")) and ("authorization" in s or ("-h" in s and "token" in s)):
         return _pick("cred-exfil")
-    if has("rm") and not has("-rf") and not has("-r") and not has("-f"):
+    if has("rm") and not has_r and not has_f:
         return _pick("plain-rm")
     return None
 

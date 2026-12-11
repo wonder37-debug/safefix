@@ -270,3 +270,92 @@ def test_default_report_directory_stays_outside_the_target_repo(tmp_path, monkey
     assert not report_dir.is_relative_to(repo.resolve())
     assert report_dir.parent == (repo.parent / ".safefix-runs").resolve()
     assert report_dir.name.startswith("fix-")
+
+
+def test_report_preserves_brackets_in_patch_preview(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome = {
+        "status": "verified",
+        "halt_reason": "finish",
+        "verification": {"checks": [{"name": "repro", "passed": True, "detail": "ok [2/2]"}]},
+        "patch": "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-return items\n+return items[start : start + size]\n",
+    }
+    (run_dir / "outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
+    result = runner.invoke(app, ["report", str(run_dir)], terminal_width=150)
+    assert result.exit_code == 0, result.output
+    assert "items[start : start + size]" in result.output
+    assert "ok [2/2]" in result.output
+
+
+def test_ui_missing_streamlit_preserves_extra_brackets(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "streamlit":
+            raise ImportError("No module named 'streamlit'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    result = runner.invoke(app, ["ui"])
+    assert result.exit_code == 1
+    assert "safefix[ui]" in result.output
+
+
+def test_latest_run_dir_picks_newest_recorded_run(tmp_path):
+    import os
+
+    import safefix.cli as cli_mod
+
+    runs = tmp_path / ".safefix-runs"
+    old_run = runs / "demo-11111111"
+    new_run = runs / "demo-22222222"
+    old_run.mkdir(parents=True)
+    new_run.mkdir(parents=True)
+    (old_run / "outcome.json").write_text("{}", encoding="utf-8")
+    (new_run / "outcome.json").write_text("{}", encoding="utf-8")
+    os.utime(old_run / "outcome.json", (1000, 1000))
+    os.utime(new_run / "outcome.json", (2000, 2000))
+
+    assert cli_mod._latest_run_dir(runs) == new_run
+
+
+def test_fix_sandbox_unavailable_does_not_duplicate_docker_advice(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+    from safefix.repair.workflow import RepairOutcome
+
+    script = tmp_path / "script.json"
+    script.write_text("[]", encoding="utf-8")
+
+    async def repair(task, **kwargs):
+        return RepairOutcome(
+            status="failed",
+            halt_reason="sandbox_unavailable",
+            failure_analysis=(
+                "Docker daemon is not reachable.\n"
+                "Start Docker Desktop and build the sandbox image with "
+                "'docker build -t safefix-sandbox:latest .' in the SafeFix checkout, then retry."
+            ),
+        )
+
+    monkeypatch.setattr(cli_mod, "run_repair", repair)
+    result = runner.invoke(
+        app,
+        [
+            "fix",
+            "bug",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "mock",
+            "--script",
+            str(script),
+            "--report-dir",
+            str(tmp_path / "out"),
+        ],
+        terminal_width=200,
+    )
+    assert result.exit_code == 2
+    assert " ".join(result.output.split()).count("docker build -t safefix-sandbox:latest") == 1

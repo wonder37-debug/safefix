@@ -21,4 +21,6 @@ class LLMResponse(BaseModel):
 
 
 class LLMProvider(Protocol):
-    async def complete(self, messages: list[Message]) -> LLMResponse: ...
+    async def complete(
+        self, messages: list[Message], tools: list[dict] | None = None
+    ) -> LLMResponse: ...

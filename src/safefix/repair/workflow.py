@@ -28,6 +28,7 @@ from safefix.agent.loop import AgentLoop, LoopDeps
 from safefix.agent.prompt import build_system_prompt
 from safefix.agent.state import Budgets
 from safefix.feedback.classifier import FeedbackClassifier
+from safefix.feedback.jest_parser import JestParser
 from safefix.feedback.pytest_parser import PytestParser
 from safefix.llm.base import LLMProvider
 from safefix.memory.store import MemoryStore
@@ -61,6 +62,7 @@ class RepairTask:
     tool_names: list[str] | None = None
     preseed_context: bool = False
     include_baseline_feedback: bool = True
+    memory_dir: Path | None = None
 
 
 class ExecSummary(BaseModel):
@@ -69,6 +71,16 @@ class ExecSummary(BaseModel):
     tail: str = ""
     classification: str | None = None
     failed_nodeids: list[str] = Field(default_factory=list)
+
+
+_JEST_CMD_RE = re.compile(r"(?i)(?:^|\s)(?:jest|npx\s+jest|npm\s+test|yarn\s+test|pnpm\s+test)(?:\s|$)")
+
+
+def _select_feedback_classifier(test_command: str, repro_command: str | None) -> FeedbackClassifier:
+    cmd = repro_command or test_command
+    if _JEST_CMD_RE.search(cmd):
+        return FeedbackClassifier(JestParser())
+    return FeedbackClassifier(PytestParser())
 
 
 _BASELINE_CONTEXT_BYTES = 2048
@@ -289,10 +301,10 @@ async def _run_repair(
                 registry=registry,
                 workspace=ws.path,
                 approval=approval,
-                feedback=FeedbackClassifier(PytestParser()),
+                feedback=_select_feedback_classifier(task.test_command, task.repro_command),
                 budgets=task.budgets,
                 system_prompt=build_system_prompt(task.issue),
-                memory=MemoryStore(report_dir / "memory"),
+                memory=MemoryStore(task.memory_dir) if task.memory_dir is not None else None,
                 sink=FanOutSink(sinks),
                 executor=executor,
                 initial_context=initial_context,

@@ -1,5 +1,4 @@
 import pytest
-
 from numtools.clamp import clamp
 
 

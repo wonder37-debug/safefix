@@ -135,3 +135,20 @@ def test_missing_command_is_none():
 def test_quoted_rm_obfuscation_unwrapped():
     # shell-quote normalizes r""m -> rm; shlex posix mode does the same
     assert assess(shell('r""m -rf /')).severity == "high"
+
+
+def test_rm_fr_and_combined_flags_are_high():
+    for cmd in ("rm -fr /", "rm -rfv build", "rm --recursive --force /tmp/x"):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_fork_bomb_classified_as_fork_bomb():
+    v = assess(shell(":(){:|:&};:"))
+    assert v.severity == "high" and "fork-bomb" in ids(v)
+
+
+def test_pytest_truncate_filter_not_false_positive():
+    assert assess(Action(tool="run_tests", args={"command": "pytest -k test_truncate"})).severity == "none"
+    v = assess(shell("psql -c 'truncate table users'"))
+    assert v.severity == "high" and "db-destroy" in ids(v)
