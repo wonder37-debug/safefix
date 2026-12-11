@@ -499,3 +499,18 @@ async def test_native_tool_calling_multiple_calls_executes_only_first_and_replie
     assert "a = 1" in tool_msgs[0]["content"]
     assert "b = 2" not in tool_msgs[1]["content"]
     assert "only the first" in tool_msgs[1]["content"].lower() or "仅执行首个" in tool_msgs[1]["content"]
+
+
+async def test_multiline_second_segment_triggers_approval_and_blocks_execution(tmp_path):
+    cmd = '```action\n{"tool": "run_tests", "args": {"command": "echo ready\\nrm -rf build"}}\n```'
+    ex = FakeExecutor(ExecResult(exit_code=0))
+    loop = make_loop(
+        tmp_path,
+        [cmd, FINISH],
+        approval=MockApprovalGateway([ApprovalDecision(decision="deny", reason="dangerous second line")]),
+        executor=ex,
+    )
+    result = await loop.run()
+    assert result.halt_reason == HaltReason.FINISH
+    assert ex.calls == 0
+    assert any("DENIED" in m.content for m in loop.messages)

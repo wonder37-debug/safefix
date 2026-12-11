@@ -181,3 +181,33 @@ def test_pytest_selector_args_with_rm_or_truncate_are_none():
         assess(Action(tool="run_tests", args={"command": 'python -m pytest -k "truncate or rm"'})).severity
         == "none"
     )
+
+
+def test_multiline_unquoted_newline_splits_segments_for_approval():
+    v_lf = assess(shell("echo ready\nrm -rf build"))
+    assert v_lf.severity == "high" and "recursive-delete" in ids(v_lf)
+
+    v_crlf = assess(shell("echo ready\r\nrm -rf build"))
+    assert v_crlf.severity == "high" and "recursive-delete" in ids(v_crlf)
+
+    v_blank = assess(shell("echo ready\n\nrm build.log"))
+    assert v_blank.severity == "low" and "plain-rm" in ids(v_blank)
+
+    v_db = assess(shell("echo ready\n/usr/bin/psql -c 'TRUNCATE users'"))
+    assert v_db.severity == "high" and "db-destroy" in ids(v_db)
+
+    v_sub = assess(shell('echo ready\nbash -c "rm -rf build"'))
+    assert v_sub.severity == "high" and "subshell-bypass" in ids(v_sub) and "recursive-delete" in ids(v_sub)
+
+
+def test_multiline_quoted_newline_does_not_split_segments():
+    assert assess(shell('echo "hello\nrm -rf build"')).severity == "none"
+    assert assess(shell("echo 'hello\nrm -rf build'")).severity == "none"
+
+
+def test_multiline_line_continuation_keeps_single_command_segment():
+    v_rm = assess(shell("rm \\\n-rf build"))
+    assert v_rm.severity == "high" and "recursive-delete" in ids(v_rm)
+
+    v_echo = assess(shell("echo ok \\\nrm -rf build"))
+    assert v_echo.severity == "none"

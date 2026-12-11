@@ -54,17 +54,67 @@ def _pick(pattern_id: str) -> tuple[str, str, str]:
     return pattern_id, severity, reason
 
 
+def _strip_line_continuations(cmd: str) -> str:
+    """Normalize CRLF and remove POSIX line continuations outside single quotes."""
+    cmd = cmd.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                nxt = cmd[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+            else:
+                out.append(ch)
+                if ch == '"':
+                    in_double = False
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                nxt = cmd[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+            else:
+                out.append(ch)
+                if ch == "'":
+                    in_single = True
+                elif ch == '"':
+                    in_double = True
+                i += 1
+    return "".join(out)
+
+
 def _tokenize(cmd: str) -> list[str]:
-    """Shell-quote equivalent: posix shlex with operator punctuation, lowercased.
+    """Shell-quote equivalent: posix shlex preserving unquoted newlines as separators.
 
     Raises ValueError on malformed input (e.g. unclosed quotes) -> forced approval.
     """
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars="|;&<>")
+    cleaned = _strip_line_continuations(cmd)
+    lex = shlex.shlex(cleaned, posix=True, punctuation_chars="|;&<>\n")
+    lex.whitespace = " \t\r"
     lex.whitespace_split = True
     return [t.lower() for t in lex]
 
 
-_SEPARATORS = {";", "&&", "||", "|", "&"}
+_SEP_CHARS = frozenset(";|&\n")
 _DB_CLIENTS = {"psql", "mysql", "sqlite3", "mongosh"}
 _ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
 
@@ -73,11 +123,15 @@ def _basename(token: str) -> str:
     return token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
 
 
+def _is_separator(tok: str) -> bool:
+    return bool(tok) and all(c in _SEP_CHARS for c in tok)
+
+
 def _split_segments(tokens: list[str]) -> list[list[str]]:
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
-        if tok in _SEPARATORS:
+        if _is_separator(tok):
             if current:
                 segments.append(current)
                 current = []
@@ -208,17 +262,13 @@ def _extract_inner(tokens: list[str]) -> str | None:
     return None
 
 
-def _assess_tokens(tokens: list[str], depth: int) -> tuple[tuple[str, str, str], bool] | None:
-    """Match current layer first, then unwrap subshell wrappers recursively."""
-    hit = _match(tokens)
-    if hit:
-        return hit, False
-    if depth <= 0 or not tokens:
+def _unwrap_segment(seg: list[str], depth: int) -> tuple[tuple[str, str, str], bool] | None:
+    if not seg:
         return None
-    if tokens[0] == "wsl" and len(tokens) > 1:
-        r = _assess_tokens(tokens[1:], depth - 1)
+    if _basename(seg[0]) == "wsl" and len(seg) > 1:
+        r = _assess_tokens(seg[1:], depth - 1)
         return (r[0], True) if r else None
-    inner = _extract_inner(tokens)
+    inner = _extract_inner(seg)
     if inner is None:
         return None
     win = _match_windows(inner)
@@ -230,6 +280,25 @@ def _assess_tokens(tokens: list[str], depth: int) -> tuple[tuple[str, str, str],
         return ("tokenize-failed", "high", "malformed inner command, forcing approval"), True
     r = _assess_tokens(inner_tokens, depth - 1)
     return (r[0], True) if r else None
+
+
+def _assess_tokens(tokens: list[str], depth: int) -> tuple[tuple[str, str, str], bool] | None:
+    """Match current layer first, then unwrap subshell wrappers in any segment."""
+    hit = _match(tokens)
+    if hit and hit[1] == "high":
+        return hit, False
+    low_result: tuple[tuple[str, str, str], bool] | None = (hit, False) if hit else None
+    if depth <= 0 or not tokens:
+        return low_result
+    for seg in _split_segments(tokens):
+        res = _unwrap_segment(seg, depth)
+        if res is None:
+            continue
+        if res[0][1] == "high":
+            return res
+        if low_result is None:
+            low_result = res
+    return low_result
 
 
 def assess(action: Action, state: SessionState | None = None) -> GuardrailVerdict:
