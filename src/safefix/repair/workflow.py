@@ -63,6 +63,7 @@ class RepairTask:
     preseed_context: bool = False
     include_baseline_feedback: bool = True
     memory_dir: Path | None = None
+    native_tool_calling: bool = False
 
 
 class ExecSummary(BaseModel):
@@ -309,6 +310,7 @@ async def _run_repair(
                 executor=executor,
                 initial_context=initial_context,
                 git_dir=ws.git_dir,
+                native_tool_calling=task.native_tool_calling,
             )
         )
         result = await loop.run()

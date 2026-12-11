@@ -240,17 +240,262 @@ async def test_usage_accumulated(tmp_path):
     assert result.usage.prompt_tokens == 10 and result.usage.completion_tokens == 5
 
 
-async def test_loop_passes_tool_schemas_including_finish_to_provider(tmp_path):
-    received_tools: list[list[dict] | None] = []
+async def test_text_endpoint_default_does_not_send_tools_and_uses_fenced_actions(tmp_path):
+    import json
 
-    class SchemaCapturingProvider:
-        async def complete(self, messages, tools=None):
-            received_tools.append(tools)
-            return LLMResponse(tool_calls=[ToolCall(id="tc-1", name="finish", arguments={})])
+    import httpx
 
-    result = await make_loop(tmp_path, SchemaCapturingProvider()).run()
+    from safefix.llm.openai_compatible import OpenAICompatProvider
+
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    requests_seen: list[dict] = []
+    replies = [
+        {"choices": [{"message": {"content": LIST}}]},
+        {"choices": [{"message": {"content": FINISH}}]},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=replies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "sk-test", client=client)
+        result = await make_loop(tmp_path, provider).run()
+
     assert result.halt_reason == HaltReason.FINISH
-    assert len(received_tools) == 1
-    assert received_tools[0] is not None
-    names = {t["function"]["name"] for t in received_tools[0]}
-    assert {"read_file", "list_files", "apply_patch", "run_tests", "finish"} <= names
+    assert len(requests_seen) == 2
+    assert "tools" not in requests_seen[0]
+    assert "tools" not in requests_seen[1]
+
+
+async def test_auth_failure_halts_without_retry(tmp_path):
+    import httpx
+
+    from safefix.llm.openai_compatible import OpenAICompatProvider
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(401, text="invalid api key")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "sk-bad", client=client, max_retries=3)
+        result = await make_loop(tmp_path, provider, native_tool_calling=True).run()
+
+    assert result.halt_reason == HaltReason.PROVIDER_ERROR
+    assert attempts == 1
+
+
+async def test_native_tool_calling_two_turns_preserves_tool_history_in_second_request(tmp_path):
+    import json
+
+    import httpx
+
+    from safefix.llm.openai_compatible import OpenAICompatProvider
+
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    requests_seen: list[dict] = []
+    replies = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_read_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "app.py"}'},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_finish_2",
+                                "type": "function",
+                                "function": {"name": "finish", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=replies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "sk-test", client=client)
+        result = await make_loop(tmp_path, provider, native_tool_calling=True).run()
+
+    assert result.halt_reason == HaltReason.FINISH
+    assert len(requests_seen) == 2
+    tool_names = {t["function"]["name"] for t in requests_seen[0]["tools"]}
+    assert {"read_file", "list_files", "apply_patch", "run_tests", "finish"} <= tool_names
+
+    msgs = requests_seen[1]["messages"]
+    assistant_msg = next(m for m in msgs if m["role"] == "assistant")
+    assert assistant_msg["tool_calls"] == [
+        {
+            "id": "call_read_1",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "app.py"}'},
+        }
+    ]
+    tool_msg = msgs[msgs.index(assistant_msg) + 1]
+    assert tool_msg["role"] == "tool"
+    assert tool_msg["tool_call_id"] == "call_read_1"
+    assert "x = 1" in tool_msg["content"]
+
+
+async def test_native_tool_calling_approval_denial_preserved_in_second_request(tmp_path):
+    import json
+
+    import httpx
+
+    from safefix.llm.openai_compatible import OpenAICompatProvider
+
+    requests_seen: list[dict] = []
+    replies = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_danger_1",
+                                "type": "function",
+                                "function": {"name": "run_tests", "arguments": '{"command": "rm -rf /"}'},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_finish_2",
+                                "type": "function",
+                                "function": {"name": "finish", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=replies.pop(0))
+
+    ex = FakeExecutor(ExecResult(exit_code=0))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "sk-test", client=client)
+        result = await make_loop(
+            tmp_path,
+            provider,
+            approval=MockApprovalGateway([ApprovalDecision(decision="deny", reason="too risky")]),
+            executor=ex,
+            native_tool_calling=True,
+        ).run()
+
+    assert result.halt_reason == HaltReason.FINISH
+    assert ex.calls == 0
+    msgs = requests_seen[1]["messages"]
+    assistant_msg = next(m for m in msgs if m["role"] == "assistant")
+    assert assistant_msg["tool_calls"][0]["id"] == "call_danger_1"
+    assert assistant_msg["tool_calls"][0]["function"]["name"] == "run_tests"
+    tool_msg = msgs[msgs.index(assistant_msg) + 1]
+    assert tool_msg["role"] == "tool"
+    assert tool_msg["tool_call_id"] == "call_danger_1"
+    assert "DENIED" in tool_msg["content"]
+
+
+async def test_native_tool_calling_multiple_calls_executes_only_first_and_replies_all_ids(tmp_path):
+    import json
+
+    import httpx
+
+    from safefix.llm.openai_compatible import OpenAICompatProvider
+
+    (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("b = 2\n", encoding="utf-8")
+    requests_seen: list[dict] = []
+    replies = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                            },
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "b.py"}'},
+                            },
+                        ],
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_finish",
+                                "type": "function",
+                                "function": {"name": "finish", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=replies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "sk-test", client=client)
+        result = await make_loop(tmp_path, provider, native_tool_calling=True).run()
+
+    assert result.halt_reason == HaltReason.FINISH
+    assert result.steps == 1
+    msgs = requests_seen[1]["messages"]
+    assistant_idx = next(i for i, m in enumerate(msgs) if m["role"] == "assistant")
+    assert [tc["id"] for tc in msgs[assistant_idx]["tool_calls"]] == ["call_1", "call_2"]
+    tool_msgs = msgs[assistant_idx + 1 : assistant_idx + 3]
+    assert [m["role"] for m in tool_msgs] == ["tool", "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["call_1", "call_2"]
+    assert "a = 1" in tool_msgs[0]["content"]
+    assert "b = 2" not in tool_msgs[1]["content"]
+    assert "only the first" in tool_msgs[1]["content"].lower() or "仅执行首个" in tool_msgs[1]["content"]
