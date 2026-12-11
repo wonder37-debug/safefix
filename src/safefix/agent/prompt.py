@@ -22,7 +22,7 @@ Available tools:
 - search_code: {{"pattern": "regex", "path": "string", "max_results": 50}}
 - read_file: {{"path": "string"}}
 - apply_patch: {{"diff": "unified diff text"}}
-- run_tests: {{"command": "string", "timeout": 120}}
+- run_tests: {{"pytest_args": ["-q", "tests/"], "timeout": 120}}  (legacy: {{"command": "string"}}; shell syntax requires approval)
 - git_status: {{}}
 - git_diff: {{}}
 - finish: {{}}

@@ -6,21 +6,26 @@ token rules can always be bypassed by a sufficiently creative command; they exis
 to force human approval on obviously dangerous actions and to catch accidents.
 
 Preserved behaviours:
-- whole-token matching after shell tokenization (no substring false positives);
+- quote- and escape-provenance-aware POSIX tokenization (quoted separators stay operands);
+- comment stripping preserves trailing newline command boundaries;
+- POSIX line continuations outside single quotes join logical commands;
+- command-segment, shell-group, control-keyword, leading-redirection, ``env`` and
+  ``command``-builtin resolution (iterative, bounded);
 - Windows deletion rules matched on the raw string before POSIX tokenization;
 - recursive subshell unwrapping (bash/sh/zsh/dash/powershell/pwsh/cmd/wsl), depth-capped;
 - state-aware escalation: any deletion attempt right after a denied action -> high;
-- tokenize failure -> forced approval (high).
+- routine ``run_tests`` pytest invocations pass through ``run_argv``; commands
+  requiring shell semantics or failing reliable parsing require explicit approval.
 """
 
 from __future__ import annotations
 
 import re
-import shlex
+from dataclasses import dataclass
 
 from safefix.models import Action, GuardrailVerdict, SessionState
+from safefix.tools.tests import parse_strict_pytest_argv
 
-# Port of dangerPatterns.json (id -> severity, reason).
 _PATTERNS: dict[str, tuple[str, str]] = {
     "recursive-delete": ("high", "recursive/forced deletion (any target path)"),
     "windows-del-recursive": ("high", "Windows recursive/forced deletion (del /s, del /f)"),
@@ -41,12 +46,60 @@ _PATTERNS: dict[str, tuple[str, str]] = {
         "high",
         "shell wrapper unwrapped (bash/sh/powershell/cmd/wsl -c); inner command audited",
     ),
+    "shell-semantics": (
+        "high",
+        "command requires shell semantics or cannot be reliably parsed as plain pytest; explicit approval required",
+    ),
+    "prefix-limit": (
+        "high",
+        "excessive command-wrapper nesting; conservative approval required",
+    ),
 }
 
 _SUBSHELL_DEPTH_LIMIT = 5
+_MAX_PREFIX_STEPS = 64
 _POSIX_SHELLS = ("bash", "sh", "zsh", "dash")
 _PS_SHELLS = ("powershell", "pwsh")
 _DELETION_RE = re.compile(r"\b(rm|unlink|shred|del|erase|rmdir|rd|remove-item|ri)\b")
+_DB_CLIENTS = {"psql", "mysql", "sqlite3", "mongosh"}
+_ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
+_FD_REDIR_RE = re.compile(r"^\d*(?:>>?|<<?<?|<>|>&\d*|<&\d*|&>>?)$")
+_SELF_CONTAINED_REDIR_RE = re.compile(r"^\d*(?:>&\d+|<&\d+|>&-|<&-)$")
+_CONTROL_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "elif",
+        "else",
+        "fi",
+        "do",
+        "done",
+        "while",
+        "until",
+        "for",
+        "case",
+        "esac",
+        "time",
+        "!",
+        "{",
+        "}",
+    }
+)
+_ENV_VALUE_OPTS = frozenset({"-u", "--unset", "-c", "--chdir", "-s", "--split-string", "-p"})
+_ENV_FLAG_OPTS = frozenset({"-i", "-0", "-v", "--ignore-environment", "--null", "--debug"})
+
+
+@dataclass(frozen=True)
+class _Tok:
+    value: str
+    is_sep: bool = False
+    is_group: bool = False
+    is_redir: bool = False
+    quoted: bool = False
+
+
+class _PrefixLimitError(Exception):
+    pass
 
 
 def _pick(pattern_id: str) -> tuple[str, str, str]:
@@ -54,84 +107,171 @@ def _pick(pattern_id: str) -> tuple[str, str, str]:
     return pattern_id, severity, reason
 
 
-def _strip_line_continuations(cmd: str) -> str:
-    """Normalize CRLF and remove POSIX line continuations outside single quotes."""
-    cmd = cmd.replace("\r\n", "\n").replace("\r", "\n")
-    out: list[str] = []
-    in_single = False
-    in_double = False
-    i = 0
-    n = len(cmd)
-    while i < n:
-        ch = cmd[i]
-        if in_single:
-            out.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-        elif in_double:
-            if ch == "\\" and i + 1 < n:
-                nxt = cmd[i + 1]
-                if nxt == "\n":
-                    i += 2
-                    continue
-                out.append(ch)
-                out.append(nxt)
-                i += 2
-            else:
-                out.append(ch)
-                if ch == '"':
-                    in_double = False
-                i += 1
-        else:
-            if ch == "\\" and i + 1 < n:
-                nxt = cmd[i + 1]
-                if nxt == "\n":
-                    i += 2
-                    continue
-                out.append(ch)
-                out.append(nxt)
-                i += 2
-            else:
-                out.append(ch)
-                if ch == "'":
-                    in_single = True
-                elif ch == '"':
-                    in_double = True
-                i += 1
-    return "".join(out)
+def _scan_tokens(cmd: str) -> list[_Tok]:
+    """Quote- and escape-aware POSIX tokenizer preserving operator provenance.
 
-
-def _tokenize(cmd: str) -> list[str]:
-    """Shell-quote equivalent: posix shlex preserving unquoted newlines as separators.
-
-    Raises ValueError on malformed input (e.g. unclosed quotes) -> forced approval.
+    - Unquoted ``;``, ``&&``, ``||``, ``|``, ``&``, ``\\n`` -> ``is_sep=True``
+    - Unquoted ``(``, ``)`` -> ``is_group=True`` (splits enclosed commands)
+    - Unquoted ``>``, ``>>``, ``<``, ``2>&1``, etc. -> ``is_redir=True``
+    - Unquoted ``#`` at word start strips comment text while preserving the
+      terminating ``\\n`` separator.
+    - Unclosed quotes raise ``ValueError`` (caller forces high-severity approval).
     """
-    cleaned = _strip_line_continuations(cmd)
-    lex = shlex.shlex(cleaned, posix=True, punctuation_chars="|;&<>\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    return [t.lower() for t in lex]
+    src = cmd.replace("\r\n", "\n").replace("\r", "\n")
+    tokens: list[_Tok] = []
+    buf: list[str] = []
+    has_word = False
+    word_quoted = False
+    i = 0
+    n = len(src)
 
+    def flush() -> None:
+        nonlocal has_word, word_quoted
+        if has_word:
+            tokens.append(_Tok(value="".join(buf).lower(), quoted=word_quoted))
+            buf.clear()
+            has_word = False
+            word_quoted = False
 
-_SEP_CHARS = frozenset(";|&\n")
-_DB_CLIENTS = {"psql", "mysql", "sqlite3", "mongosh"}
-_ENV_ASSIGN_RE = re.compile(r"^[a-z_][a-z0-9_]*=.*$")
+    while i < n:
+        ch = src[i]
+
+        # Horizontal whitespace
+        if ch in (" ", "\t"):
+            flush()
+            i += 1
+            continue
+
+        # Unquoted newline is a command separator
+        if ch == "\n":
+            flush()
+            tokens.append(_Tok(value="\n", is_sep=True))
+            i += 1
+            continue
+
+        # Comment at start of an unquoted word: skip text, preserve trailing '\n'
+        if ch == "#" and not has_word:
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        # Unquoted backslash escape / line continuation
+        if ch == "\\":
+            if i + 1 < n and src[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 1 < n:
+                has_word = True
+                word_quoted = True
+                buf.append(src[i + 1])
+                i += 2
+                continue
+            has_word = True
+            buf.append("\\")
+            i += 1
+            continue
+
+        # Single-quoted span (no escapes, no continuations)
+        if ch == "'":
+            has_word = True
+            word_quoted = True
+            i += 1
+            while i < n and src[i] != "'":
+                buf.append(src[i])
+                i += 1
+            if i >= n:
+                raise ValueError("unclosed single quote")
+            i += 1
+            continue
+
+        # Double-quoted span (supports \\, \", \$, \`, and \<newline> continuation)
+        if ch == '"':
+            has_word = True
+            word_quoted = True
+            i += 1
+            while i < n and src[i] != '"':
+                if src[i] == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                buf.append(src[i])
+                i += 1
+            if i >= n:
+                raise ValueError("unclosed double quote")
+            i += 1
+            continue
+
+        # Unquoted shell group delimiters '(' and ')'
+        if ch in ("(", ")"):
+            # Preserve fork-bomb signature ":(){" if ':' immediately precedes '()'
+            if ch == "(" and has_word and "".join(buf) == ":" and src[i : i + 3] == "(){":
+                buf.append("(){")
+                i += 3
+                continue
+            flush()
+            tokens.append(_Tok(value=ch, is_group=True))
+            i += 1
+            continue
+
+        # Unquoted redirection operators (including fd-prefixed like 2>&1, 2>, &>)
+        if ch in (">", "<") or (ch == "&" and i + 1 < n and src[i + 1] == ">"):
+            fd_prefix = ""
+            if has_word and not word_quoted and "".join(buf).isdigit():
+                fd_prefix = "".join(buf)
+                buf.clear()
+                has_word = False
+            else:
+                flush()
+            start = i
+            if src[i : i + 3] in ("<<<", "&>>"):
+                i += 3
+            elif src[i : i + 2] in (">>", "<<", "<>", ">&", "<&", "&>"):
+                i += 2
+                if src[start:i] in (">&", "<&"):
+                    if i < n and src[i] == "-":
+                        i += 1
+                    else:
+                        while i < n and src[i].isdigit():
+                            i += 1
+            else:
+                i += 1
+            op = (fd_prefix + src[start:i]).lower()
+            tokens.append(_Tok(value=op, is_redir=True))
+            continue
+
+        # Unquoted command separators ';', '&&', '||', '|', '&'
+        if ch in (";", "|", "&"):
+            flush()
+            if src[i : i + 2] in ("&&", "||"):
+                tokens.append(_Tok(value=src[i : i + 2], is_sep=True))
+                i += 2
+            else:
+                tokens.append(_Tok(value=ch, is_sep=True))
+                i += 1
+            continue
+
+        has_word = True
+        buf.append(ch)
+        i += 1
+
+    flush()
+    return tokens
 
 
 def _basename(token: str) -> str:
     return token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
 
 
-def _is_separator(tok: str) -> bool:
-    return bool(tok) and all(c in _SEP_CHARS for c in tok)
-
-
-def _split_segments(tokens: list[str]) -> list[list[str]]:
-    segments: list[list[str]] = []
-    current: list[str] = []
+def _split_segments(tokens: list[_Tok]) -> list[list[_Tok]]:
+    segments: list[list[_Tok]] = []
+    current: list[_Tok] = []
     for tok in tokens:
-        if _is_separator(tok):
+        if tok.is_sep or tok.is_group:
             if current:
                 segments.append(current)
                 current = []
@@ -142,17 +282,118 @@ def _split_segments(tokens: list[str]) -> list[list[str]]:
     return segments
 
 
-def _command_and_args(segment: list[str]) -> tuple[str, list[str]]:
+def _command_and_args(segment: list[_Tok]) -> tuple[str, list[str]]:
+    """Iteratively resolve the executable and its arguments for one command segment.
+
+    Skips leading redirections, shell control keywords, env assignments, ``env``
+    (with its own options), and the ``command`` builtin. Bounded to avoid
+    unbounded work on adversarial inputs.
+    """
     i = 0
-    while i < len(segment) and _ENV_ASSIGN_RE.match(segment[i]):
-        i += 1
-    if i >= len(segment):
-        return "", []
-    exe = _basename(segment[i])
-    args = segment[i + 1 :]
-    if exe == "env" and args:
-        return _command_and_args(args)
-    return exe, args
+    n = len(segment)
+    steps = 0
+
+    while i < n:
+        steps += 1
+        if steps > _MAX_PREFIX_STEPS:
+            raise _PrefixLimitError("prefix resolution limit exceeded")
+
+        tok = segment[i]
+
+        # Leading redirection operator (e.g. "> log rm -rf build", "2>&1 > log rm -rf build")
+        if tok.is_redir:
+            i += 1
+            if not _SELF_CONTAINED_REDIR_RE.match(tok.value) and i < n and not segment[i].is_redir:
+                i += 1
+            continue
+
+        # Unquoted shell control keywords (e.g. "then rm -rf build", "do rm -rf build", "{ rm -rf build")
+        if not tok.quoted and tok.value in _CONTROL_KEYWORDS:
+            i += 1
+            continue
+
+        # Leading VAR=VAL assignment
+        if not tok.quoted and _ENV_ASSIGN_RE.match(tok.value):
+            i += 1
+            continue
+
+        exe = _basename(tok.value)
+
+        # Unwrap `env [options] [VAR=VAL ...] [--] cmd ...`
+        if exe == "env":
+            i += 1
+            while i < n:
+                steps += 1
+                if steps > _MAX_PREFIX_STEPS:
+                    raise _PrefixLimitError("prefix resolution limit exceeded")
+                cur = segment[i]
+                if cur.is_redir:
+                    i += 1
+                    if not _SELF_CONTAINED_REDIR_RE.match(cur.value) and i < n and not segment[i].is_redir:
+                        i += 1
+                    continue
+                val = cur.value
+                if val == "--":
+                    i += 1
+                    break
+                if val in _ENV_VALUE_OPTS:
+                    i += 2
+                    continue
+                if any(val.startswith(opt + "=") for opt in ("--unset", "--chdir", "--split-string")):
+                    i += 1
+                    continue
+                if val in _ENV_FLAG_OPTS or (
+                    len(val) > 1
+                    and val.startswith("-")
+                    and not val.startswith("--")
+                    and set(val[1:]) <= {"i", "0", "v"}
+                ):
+                    i += 1
+                    continue
+                if not cur.quoted and _ENV_ASSIGN_RE.match(val):
+                    i += 1
+                    continue
+                break
+            continue
+
+        # Unwrap `command [-p] [--] cmd ...` (skip query-only -v / -V)
+        if exe == "command":
+            j = i + 1
+            query_only = False
+            while j < n:
+                val = segment[j].value
+                if val == "--":
+                    j += 1
+                    break
+                if val in ("-v", "-V"):
+                    query_only = True
+                    break
+                if val == "-p":
+                    j += 1
+                    continue
+                break
+            if not query_only and j < n:
+                i = j
+                continue
+
+        # Collect command arguments, omitting redirection operators & their targets
+        args: list[str] = []
+        k = i + 1
+        while k < n:
+            if segment[k].is_redir:
+                if not _SELF_CONTAINED_REDIR_RE.match(segment[k].value) and k + 1 < n:
+                    k += 2
+                else:
+                    k += 1
+                continue
+            if not segment[k].quoted and segment[k].value in ("}",):
+                k += 1
+                continue
+            args.append(segment[k].value)
+            k += 1
+        return exe, args
+
+    return "", []
 
 
 def _own_options(args: list[str]) -> tuple[str, set[str]]:
@@ -168,18 +409,29 @@ def _own_options(args: list[str]) -> tuple[str, set[str]]:
     return "".join(short_chars), long_flags
 
 
-def _pipe_to_shell(tokens: list[str]) -> bool:
-    return any(
-        t == "|" and i + 1 < len(tokens) and _basename(tokens[i + 1]) in _POSIX_SHELLS
-        for i, t in enumerate(tokens)
-    )
+def _pipe_to_shell(tokens: list[_Tok]) -> bool:
+    for idx, tok in enumerate(tokens):
+        if tok.is_sep and tok.value == "|" and idx + 1 < len(tokens):
+            nxt = tokens[idx + 1]
+            if not nxt.is_sep and _basename(nxt.value) in _POSIX_SHELLS:
+                return True
+    return False
 
 
-def _match_segment(segment: list[str]) -> tuple[str, str, str] | None:
+def _has_header_flag(args: list[str]) -> bool:
+    for a in args:
+        if a == "--":
+            break
+        if a == "-h" or a.startswith("-h") or a == "--header" or a.startswith("--header="):
+            return True
+    return False
+
+
+def _match_segment(segment: list[_Tok]) -> tuple[str, str, str] | None:
     exe, args = _command_and_args(segment)
     if not exe:
         return None
-    seg_str = " ".join(segment)
+    seg_str = " ".join(t.value for t in segment)
     short_flags, long_flags = _own_options(args)
 
     if exe == "rm":
@@ -200,22 +452,24 @@ def _match_segment(segment: list[str]) -> tuple[str, str, str] | None:
     ):
         return _pick("db-destroy")
     if exe in ("curl", "wget") and (
-        "authorization" in seg_str or (("-h" in args or "--header" in args) and "token" in seg_str)
+        "authorization" in seg_str or (_has_header_flag(args) and "token" in seg_str)
     ):
         return _pick("cred-exfil")
     return None
 
 
-def _match(tokens: list[str]) -> tuple[str, str, str] | None:
-    s = " ".join(tokens)
-    if ":(){" in "".join(tokens):
+def _match(tokens: list[_Tok]) -> tuple[str, str, str] | None:
+    s = " ".join(t.value for t in tokens)
+    if ":(){" in "".join(t.value for t in tokens):
         return _pick("fork-bomb")
     if "> /etc/" in s or "> /dev/sd" in s or "/etc/cron" in s:
         return _pick("system-write")
 
     segments = _split_segments(tokens)
-    if _pipe_to_shell(tokens) and any(_command_and_args(seg)[0] in ("curl", "wget") for seg in segments):
-        return _pick("remote-script-exec")
+    if _pipe_to_shell(tokens):
+        for seg in segments:
+            if _command_and_args(seg)[0] in ("curl", "wget"):
+                return _pick("remote-script-exec")
 
     low_hit: tuple[str, str, str] | None = None
     for seg in segments:
@@ -243,7 +497,7 @@ def _match_windows(raw: str) -> tuple[str, str, str] | None:
 def _extract_inner(tokens: list[str]) -> str | None:
     if not tokens:
         return None
-    t0 = tokens[0]
+    t0 = _basename(tokens[0])
     if t0 in _POSIX_SHELLS:
         if "-c" in tokens:
             i = tokens.index("-c")
@@ -262,27 +516,32 @@ def _extract_inner(tokens: list[str]) -> str | None:
     return None
 
 
-def _unwrap_segment(seg: list[str], depth: int) -> tuple[tuple[str, str, str], bool] | None:
+def _unwrap_segment(seg: list[_Tok], depth: int) -> tuple[tuple[str, str, str], bool] | None:
     if not seg:
         return None
-    if _basename(seg[0]) == "wsl" and len(seg) > 1:
-        r = _assess_tokens(seg[1:], depth - 1)
+    exe, args = _command_and_args(seg)
+    if not exe:
+        return None
+    raw_words = [exe, *args]
+    if exe == "wsl" and len(raw_words) > 1:
+        sub_tokens = seg[1:]
+        r = _assess_tokens(sub_tokens, depth - 1)
         return (r[0], True) if r else None
-    inner = _extract_inner(seg)
+    inner = _extract_inner(raw_words)
     if inner is None:
         return None
     win = _match_windows(inner)
     if win:
         return win, True
     try:
-        inner_tokens = _tokenize(inner)
+        inner_tokens = _scan_tokens(inner)
     except ValueError:
         return ("tokenize-failed", "high", "malformed inner command, forcing approval"), True
     r = _assess_tokens(inner_tokens, depth - 1)
     return (r[0], True) if r else None
 
 
-def _assess_tokens(tokens: list[str], depth: int) -> tuple[tuple[str, str, str], bool] | None:
+def _assess_tokens(tokens: list[_Tok], depth: int) -> tuple[tuple[str, str, str], bool] | None:
     """Match current layer first, then unwrap subshell wrappers in any segment."""
     hit = _match(tokens)
     if hit and hit[1] == "high":
@@ -305,7 +564,18 @@ def assess(action: Action, state: SessionState | None = None) -> GuardrailVerdic
     """Rate a tool action. Only command-carrying tools are audited."""
     if action.tool not in ("run_shell", "run_tests"):
         return GuardrailVerdict(severity="none")
+
+    # Structured pytest_args runs directly via run_argv with no shell.
+    if (
+        action.tool == "run_tests"
+        and action.args.get("pytest_args") is not None
+        and not action.args.get("command")
+    ):
+        return GuardrailVerdict(severity="none")
+
     cmd = str(action.args.get("command") or "")
+    if not cmd.strip():
+        return GuardrailVerdict(severity="none")
     raw = cmd.lower()
 
     if state is not None and state.last_denied and _DELETION_RE.search(raw):
@@ -317,18 +587,27 @@ def assess(action: Action, state: SessionState | None = None) -> GuardrailVerdic
         return GuardrailVerdict(severity=win[1], reasons=[f"{win[0]}: {win[2]}"])
 
     try:
-        tokens = _tokenize(cmd)
+        tokens = _scan_tokens(cmd)
+        res = _assess_tokens(tokens, _SUBSHELL_DEPTH_LIMIT)
     except ValueError:
         return GuardrailVerdict(
             severity="high", reasons=["tokenize-failed: malformed command, forcing approval"]
         )
+    except _PrefixLimitError:
+        pid, severity, reason = _pick("prefix-limit")
+        return GuardrailVerdict(severity=severity, reasons=[f"{pid}: {reason}"])
 
-    res = _assess_tokens(tokens, _SUBSHELL_DEPTH_LIMIT)
-    if res is None:
-        return GuardrailVerdict(severity="none")
-    hit, via_subshell = res
-    reasons = [f"{hit[0]}: {hit[2]}"]
-    if via_subshell:
-        pid, _, reason = _pick("subshell-bypass")
-        reasons.insert(0, f"{pid}: {reason}")
-    return GuardrailVerdict(severity=hit[1], reasons=reasons)
+    if res is not None:
+        hit, via_subshell = res
+        reasons = [f"{hit[0]}: {hit[2]}"]
+        if via_subshell:
+            pid, _, reason = _pick("subshell-bypass")
+            reasons.insert(0, f"{pid}: {reason}")
+        return GuardrailVerdict(severity=hit[1], reasons=reasons)
+
+    # For run_tests, anything outside strict shell-free pytest argv requires approval.
+    if action.tool == "run_tests" and parse_strict_pytest_argv(cmd) is None:
+        pid, severity, reason = _pick("shell-semantics")
+        return GuardrailVerdict(severity=severity, reasons=[f"{pid}: {reason}"])
+
+    return GuardrailVerdict(severity="none")

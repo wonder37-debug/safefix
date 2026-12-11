@@ -46,6 +46,8 @@ class DemoExecutor:
     async def run_argv(
         self, argv: list[str], *, cwd: Path, timeout: float, stdin: bytes | None = None
     ) -> ExecResult:
+        if stdin is None and (len(argv) < 5 or argv[1:3] != ["-I", "-c"]):
+            return await self.run(" ".join(argv), cwd=cwd, timeout=timeout)
         result = await self.run("", cwd=cwd, timeout=timeout)
         counts = {
             "origin_ok": True,

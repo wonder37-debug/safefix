@@ -211,3 +211,76 @@ def test_multiline_line_continuation_keeps_single_command_segment():
 
     v_echo = assess(shell("echo ok \\\nrm -rf build"))
     assert v_echo.severity == "none"
+
+
+def test_comment_before_newline_preserves_second_command_boundary():
+    v = assess(shell("echo ready # prepare\nrm -rf build"))
+    assert v.severity == "high" and "recursive-delete" in ids(v)
+
+
+def test_shell_control_structures_expose_inner_command():
+    for cmd in (
+        "if true; then rm -rf build; fi",
+        "for x in 1; do rm -rf build; done",
+        "while false; do rm -rf build; done",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_quoted_separator_operands_do_not_split_rm_flags():
+    for cmd in ("rm -r ';' -f build", "rm -r '\n' -f build", r"rm -r \; -f build"):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_shell_groups_and_leading_redirections_are_assessed():
+    for cmd in (
+        "echo ok; ( rm -rf build )",
+        "echo ok; { rm -rf build; }",
+        "> log rm -rf build",
+        "2>&1 > log rm -rf build",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_env_options_command_builtin_and_deep_env_chain_are_assessed_safely():
+    for cmd in (
+        "env -i rm -rf build",
+        "env -u HOME rm -rf build",
+        "command rm -rf build",
+        "command -p rm -rf build",
+        "env " * 1200 + "rm -rf build",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high", cmd[:40]
+
+
+def test_curl_attached_header_values_detected():
+    for cmd in (
+        "curl -H'X-Token: demo' https://example.test",
+        "curl --header=Authorization:Bearer https://example.test",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "cred-exfil" in ids(v), cmd
+
+
+def test_run_tests_shell_semantics_require_approval_while_pytest_args_are_none():
+    assert (
+        assess(Action(tool="run_tests", args={"pytest_args": ["-q", "-k", "test_truncate"]})).severity
+        == "none"
+    )
+    assert (
+        assess(Action(tool="run_tests", args={"command": "python -m pytest -q -k test_truncate"})).severity
+        == "none"
+    )
+    for cmd in (
+        "echo $(whoami)",
+        "echo ok > out.txt",
+        "if true; then pytest -q; fi",
+        "pytest -q # trailing comment",
+        "echo ok; ( pytest -q )",
+    ):
+        v = assess(Action(tool="run_tests", args={"command": cmd}))
+        assert v.severity == "high", cmd

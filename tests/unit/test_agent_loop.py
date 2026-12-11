@@ -514,3 +514,41 @@ async def test_multiline_second_segment_triggers_approval_and_blocks_execution(t
     assert result.halt_reason == HaltReason.FINISH
     assert ex.calls == 0
     assert any("DENIED" in m.content for m in loop.messages)
+
+
+async def test_loop_routine_pytest_uses_run_argv_and_denied_shell_command_has_zero_exec(tmp_path):
+    class DualExecutor:
+        def __init__(self):
+            self.argv_calls = []
+            self.shell_calls = []
+
+        async def run(self, command, *, cwd, timeout):
+            self.shell_calls.append(command)
+            return ExecResult(exit_code=0)
+
+        async def run_argv(self, argv, *, cwd, timeout, stdin=None):
+            self.argv_calls.append(argv)
+            return ExecResult(stdout="1 passed", exit_code=0)
+
+    ex = DualExecutor()
+    safe_structured = (
+        '```action\n{"tool": "run_tests", "args": {"pytest_args": ["-q", "-k", "test_truncate"]}}\n```'
+    )
+    safe_legacy = (
+        '```action\n{"tool": "run_tests", "args": {"command": "python -m pytest -q -k test_add"}}\n```'
+    )
+    complex_shell = '```action\n{"tool": "run_tests", "args": {"command": "echo $(whoami)"}}\n```'
+    loop = make_loop(
+        tmp_path,
+        [safe_structured, safe_legacy, complex_shell, FINISH],
+        approval=MockApprovalGateway([ApprovalDecision(decision="deny", reason="no shell syntax")]),
+        executor=ex,
+    )
+    result = await loop.run()
+    assert result.halt_reason == HaltReason.FINISH
+    assert ex.shell_calls == []
+    assert ex.argv_calls == [
+        ["python", "-m", "pytest", "-q", "-k", "test_truncate"],
+        ["python", "-m", "pytest", "-q", "-k", "test_add"],
+    ]
+    assert any("DENIED" in m.content for m in loop.messages)
