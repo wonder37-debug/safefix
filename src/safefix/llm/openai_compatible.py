@@ -43,12 +43,39 @@ def normalize_base_url(base_url: str) -> str:
 
 
 def adapt_messages(messages: list[Message]) -> list[dict]:
-    return [
-        {"role": "user", "content": "Observation: " + m.content}
-        if m.role == "observation"
-        else {"role": m.role, "content": m.content}
-        for m in messages
-    ]
+    adapted: list[dict] = []
+    for m in messages:
+        if m.role == "observation" and m.tool_call_id:
+            adapted.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id,
+                    "content": m.content,
+                }
+            )
+        elif m.role == "observation":
+            adapted.append({"role": "user", "content": "Observation: " + m.content})
+        elif m.role == "assistant" and m.tool_calls:
+            adapted.append(
+                {
+                    "role": "assistant",
+                    "content": m.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in m.tool_calls
+                    ],
+                }
+            )
+        else:
+            adapted.append({"role": m.role, "content": m.content})
+    return adapted
 
 
 def _retryable_status(status: int) -> bool:

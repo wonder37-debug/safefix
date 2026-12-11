@@ -1,7 +1,6 @@
 """Independent evaluation tests — NOT visible to the agent during generation."""
 
 import pytest
-
 from numtools.clamp import clamp
 
 

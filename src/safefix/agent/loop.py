@@ -15,6 +15,7 @@ no network — the grading property of the original harness is preserved.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -41,6 +42,25 @@ from safefix.tools.registry import ToolContext, ToolRegistry
 
 PolicyFn = Callable[[Action, SessionState | None], GuardrailVerdict]
 
+_FINISH_SCHEMA: dict = {
+    "type": "function",
+    "function": {
+        "name": "finish",
+        "description": "Declare that the repair is complete and ready for independent verification.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+}
+
+
+def _accepts_tools(complete_fn: Callable) -> bool:
+    try:
+        sig = inspect.signature(complete_fn)
+    except (TypeError, ValueError):
+        return False
+    return "tools" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
 
 @dataclass
 class LoopDeps:
@@ -59,6 +79,7 @@ class LoopDeps:
     monotonic: Callable[[], float] = time.monotonic
     initial_context: str | None = None
     git_dir: Path | None = None
+    native_tool_calling: bool = False
 
 
 class AgentLoop:
@@ -82,6 +103,30 @@ class AgentLoop:
         self._sink.emit(
             ExecutionEvent(seq=self._seq, type=type_, payload=payload, iter=self._iter, ts=time.time())
         )
+
+    def _append_tool_result(self, native_calls: list, content: str, *, warn: str | None = None) -> None:
+        if native_calls:
+            first_tc = native_calls[0]
+            tool_content = f"{warn}\n{content}" if warn else content
+            self.messages.append(
+                Message(
+                    role="observation",
+                    tool_call_id=first_tc.id,
+                    name=first_tc.name,
+                    content=tool_content,
+                )
+            )
+            for ignored in native_calls[1:]:
+                self.messages.append(
+                    Message(
+                        role="observation",
+                        tool_call_id=ignored.id,
+                        name=ignored.name,
+                        content="Ignored: only the first tool call per turn is executed (仅执行首个 action)",
+                    )
+                )
+        else:
+            self.messages.append(Message(role="user", content=f"Observation: {content}"))
 
     def _halt(self, reason: HaltReason, result: LoopResult, **payload) -> LoopResult:
         self.state = TaskState.HALTED
@@ -132,8 +177,14 @@ class AgentLoop:
             llm_calls += 1
             # remaining wall-clock budget bounds IN-FLIGHT calls
             remaining = deps.budgets.max_wall_seconds - (deps.monotonic() - start)
+            tool_schemas = [*deps.registry.schemas(), _FINISH_SCHEMA]
+            call = (
+                deps.llm.complete(self.messages, tools=tool_schemas)
+                if deps.native_tool_calling and _accepts_tools(deps.llm.complete)
+                else deps.llm.complete(self.messages)
+            )
             try:
-                resp = await asyncio.wait_for(deps.llm.complete(self.messages), timeout=max(remaining, 0.001))
+                resp = await asyncio.wait_for(call, timeout=max(remaining, 0.001))
             except TimeoutError:
                 return self._halt(
                     HaltReason.BUDGET_EXCEEDED, snapshot(HaltReason.BUDGET_EXCEEDED), budget="wall_seconds"
@@ -155,13 +206,14 @@ class AgentLoop:
                 completion_tokens=usage.completion_tokens + resp.usage.completion_tokens,
             )
             self._emit("usage", {"tokens": usage.total_tokens, "elapsed_s": deps.monotonic() - start})
-            self.messages.append(Message(role="assistant", content=resp.text))
+            native_calls = resp.tool_calls
+            self.messages.append(Message(role="assistant", content=resp.text, tool_calls=native_calls))
             said = strip_action_fences(resp.text)
             if said:
                 self._emit("thought", {"text": said})
 
-            if resp.tool_calls:
-                acts = [tc.to_action() for tc in resp.tool_calls]
+            if native_calls:
+                acts = [tc.to_action() for tc in native_calls]
             else:
                 acts = parse_actions(resp.text)
             if not acts:
@@ -172,7 +224,7 @@ class AgentLoop:
                     )
                 )
                 continue
-            if len(acts) > 1:
+            if len(acts) > 1 and not native_calls:
                 self.messages.append(
                     Message(
                         role="user",
@@ -187,6 +239,7 @@ class AgentLoop:
                 return self._halt(HaltReason.FINISH, snapshot(HaltReason.FINISH))
 
             verdict = self._policy(action, self._session)
+            low_warn: str | None = None
             if verdict.severity == "high":
                 self.state = TaskState.WAITING_APPROVAL
                 self._emit("approval_request", {"action": action.model_dump(), "reasons": verdict.reasons})
@@ -199,14 +252,14 @@ class AgentLoop:
                             HaltReason.USER_ABORT, snapshot(HaltReason.USER_ABORT), user_reason=dec.reason
                         )
                     self._session.last_denied = True
-                    denied_text = f"Observation: DENIED: {dec.reason} (reasons: {'; '.join(verdict.reasons)})"
-                    self.messages.append(Message(role="user", content=denied_text))
-                    self._emit("observation", {"denied": denied_text})
+                    denied_text = f"DENIED: {dec.reason} (reasons: {'; '.join(verdict.reasons)})"
+                    self._append_tool_result(native_calls, denied_text)
+                    self._emit("observation", {"denied": f"Observation: {denied_text}"})
                     continue
             elif verdict.severity == "low":
-                self.messages.append(
-                    Message(role="user", content=f"Observation: WARN(low): {'; '.join(verdict.reasons)}")
-                )
+                low_warn = f"WARN(low): {'; '.join(verdict.reasons)}"
+                if not native_calls:
+                    self.messages.append(Message(role="user", content=f"Observation: {low_warn}"))
 
             self._session.last_denied = False
             if steps >= deps.budgets.max_steps:
@@ -224,7 +277,11 @@ class AgentLoop:
                 )
             steps += 1
 
-            if action.tool == "run_tests" and not obs.ok:
+            if (
+                action.tool == "run_tests"
+                and not obs.ok
+                and (obs.exit_code is not None or obs.error == "timeout")
+            ):
                 fb = deps.feedback.parse(obs)
                 loc = f"{fb.location.file}:{fb.location.line}" if fb.location else ""
                 key = f"{fb.kind.value}|{','.join(sorted(fb.failed_tests))}|{loc}"
@@ -233,12 +290,15 @@ class AgentLoop:
                 else:
                     same_count = 1
                     last_fail_key = key
-                self.messages.append(Message(role="user", content=f"Observation: {fb.model_dump_json()}"))
+                payload_text = fb.model_dump_json()
+                if obs.content:
+                    payload_text = f"{payload_text}\n{obs.content}"
+                self._append_tool_result(native_calls, payload_text, warn=low_warn)
                 self._emit("observation", fb.model_dump())
                 if same_count >= deps.budgets.max_same_failure:
                     return self._halt(HaltReason.STUCK, snapshot(HaltReason.STUCK), key=key)
             else:
-                self.messages.append(Message(role="user", content=f"Observation: {obs.model_dump_json()}"))
+                self._append_tool_result(native_calls, obs.model_dump_json(), warn=low_warn)
                 self._emit("observation", obs.model_dump())
                 if action.tool == "apply_patch" and obs.ok:
                     # actual progress: a landed patch resets the repeated-failure counter

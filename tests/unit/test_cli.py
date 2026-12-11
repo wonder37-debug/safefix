@@ -1,6 +1,7 @@
 """CLI contract tests (Typer CliRunner, offline)."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -270,3 +271,215 @@ def test_default_report_directory_stays_outside_the_target_repo(tmp_path, monkey
     assert not report_dir.is_relative_to(repo.resolve())
     assert report_dir.parent == (repo.parent / ".safefix-runs").resolve()
     assert report_dir.name.startswith("fix-")
+
+
+def test_report_preserves_brackets_in_patch_preview(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome = {
+        "status": "verified",
+        "halt_reason": "finish",
+        "verification": {"checks": [{"name": "repro", "passed": True, "detail": "ok [2/2]"}]},
+        "patch": "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-return items\n+return items[start : start + size]\n",
+    }
+    (run_dir / "outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
+    result = runner.invoke(app, ["report", str(run_dir)], terminal_width=150)
+    assert result.exit_code == 0, result.output
+    assert "items[start : start + size]" in result.output
+    assert "ok [2/2]" in result.output
+
+
+def test_ui_missing_streamlit_preserves_extra_brackets(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "streamlit":
+            raise ImportError("No module named 'streamlit'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    result = runner.invoke(app, ["ui"])
+    assert result.exit_code == 1
+    assert "safefix[ui]" in result.output
+
+
+def test_latest_run_dir_picks_newest_recorded_run(tmp_path):
+    import os
+
+    import safefix.cli as cli_mod
+
+    runs = tmp_path / ".safefix-runs"
+    old_run = runs / "demo-11111111"
+    new_run = runs / "demo-22222222"
+    old_run.mkdir(parents=True)
+    new_run.mkdir(parents=True)
+    (old_run / "outcome.json").write_text("{}", encoding="utf-8")
+    (new_run / "outcome.json").write_text("{}", encoding="utf-8")
+    os.utime(old_run / "outcome.json", (1000, 1000))
+    os.utime(new_run / "outcome.json", (2000, 2000))
+
+    assert cli_mod._latest_run_dir(runs) == new_run
+
+
+def test_fix_sandbox_unavailable_does_not_duplicate_docker_advice(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+    from safefix.repair.workflow import RepairOutcome
+
+    script = tmp_path / "script.json"
+    script.write_text("[]", encoding="utf-8")
+
+    async def repair(task, **kwargs):
+        return RepairOutcome(
+            status="failed",
+            halt_reason="sandbox_unavailable",
+            failure_analysis=(
+                "Docker daemon is not reachable.\n"
+                "Start Docker Desktop and build the sandbox image with "
+                "'docker build -t safefix-sandbox:latest .' in the SafeFix checkout, then retry."
+            ),
+        )
+
+    monkeypatch.setattr(cli_mod, "run_repair", repair)
+    result = runner.invoke(
+        app,
+        [
+            "fix",
+            "bug",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "mock",
+            "--script",
+            str(script),
+            "--report-dir",
+            str(tmp_path / "out"),
+        ],
+        terminal_width=200,
+    )
+    assert result.exit_code == 2
+    assert " ".join(result.output.split()).count("docker build -t safefix-sandbox:latest") == 1
+
+
+def test_ui_discovery_from_repo_root_and_subdir_finds_sibling_fix_run(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+
+    repo = tmp_path / "project"
+    sub = repo / "src" / "pkg"
+    (repo / ".git").mkdir(parents=True)
+    sub.mkdir(parents=True)
+    sibling_run = tmp_path / ".safefix-runs" / "fix-abc123"
+    sibling_run.mkdir(parents=True)
+    (sibling_run / "outcome.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    assert cli_mod._latest_run_dir() == sibling_run
+
+    monkeypatch.chdir(sub)
+    assert cli_mod._latest_run_dir() == sibling_run
+
+
+def test_ui_discovery_supports_legacy_demo_and_explicit_run_dir(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import types
+
+    legacy = tmp_path / ".safefix-runs" / "demo"
+    legacy.mkdir(parents=True)
+    (legacy / "outcome.json").write_text("{}", encoding="utf-8")
+    explicit = tmp_path / "custom-run"
+    explicit.mkdir()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(sys.modules, "streamlit", types.ModuleType("streamlit"))
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: launched.append(cmd))
+
+    res_default = runner.invoke(app, ["ui"])
+    assert res_default.exit_code == 0, res_default.output
+    assert Path(launched[-1][-1]).resolve() == legacy.resolve()
+
+    res_explicit = runner.invoke(app, ["ui", "--run-dir", str(explicit)])
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert Path(launched[-1][-1]).resolve() == explicit.resolve()
+
+
+def test_preparation_error_still_prints_setup_hint_when_stderr_mentions_flag(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+    from safefix.repair.workflow import RepairOutcome
+
+    repo = materialize_fixture("paginate", tmp_path / "repo")
+    script = tmp_path / "script.json"
+    script.write_text("[]", encoding="utf-8")
+
+    async def run(task, **kwargs):
+        return RepairOutcome(
+            status="failed",
+            halt_reason="preparation_error",
+            failure_analysis="trusted preparation failed (exit 2): unknown option: --setup-command",
+        )
+
+    monkeypatch.setattr(cli_mod, "run_repair", run)
+    result = runner.invoke(
+        app,
+        [
+            "fix",
+            "--repo",
+            str(repo),
+            "--issue",
+            "bug",
+            "--mode",
+            "mock",
+            "--script",
+            str(script),
+            "--report-dir",
+            str(tmp_path / "out"),
+        ],
+        terminal_width=200,
+    )
+    assert result.exit_code == 2
+    flat = " ".join(result.output.split())
+    assert "--setup-command 'pip install --target .deps -r requirements.txt'" in flat
+
+
+def test_preparation_error_avoids_duplicate_setup_hint_when_guidance_present(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+    from safefix.repair.workflow import RepairOutcome
+
+    repo = materialize_fixture("paginate", tmp_path / "repo")
+    script = tmp_path / "script.json"
+    script.write_text("[]", encoding="utf-8")
+
+    async def run(task, **kwargs):
+        return RepairOutcome(
+            status="failed",
+            halt_reason="preparation_error",
+            failure_analysis=(
+                "Dependencies missing. Run with "
+                "--setup-command 'pip install --target .deps -r requirements.txt'."
+            ),
+        )
+
+    monkeypatch.setattr(cli_mod, "run_repair", run)
+    result = runner.invoke(
+        app,
+        [
+            "fix",
+            "--repo",
+            str(repo),
+            "--issue",
+            "bug",
+            "--mode",
+            "mock",
+            "--script",
+            str(script),
+            "--report-dir",
+            str(tmp_path / "out"),
+        ],
+        terminal_width=200,
+    )
+    assert result.exit_code == 2
+    flat = " ".join(result.output.split())
+    assert flat.count("--setup-command 'pip install --target .deps -r requirements.txt'") == 1

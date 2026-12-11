@@ -135,3 +135,181 @@ def test_missing_command_is_none():
 def test_quoted_rm_obfuscation_unwrapped():
     # shell-quote normalizes r""m -> rm; shlex posix mode does the same
     assert assess(shell('r""m -rf /')).severity == "high"
+
+
+def test_rm_fr_and_combined_flags_are_high():
+    for cmd in ("rm -fr /", "rm -rfv build", "rm --recursive --force /tmp/x"):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_fork_bomb_classified_as_fork_bomb():
+    v = assess(shell(":(){:|:&};:"))
+    assert v.severity == "high" and "fork-bomb" in ids(v)
+
+
+def test_pytest_truncate_filter_not_false_positive():
+    assert assess(Action(tool="run_tests", args={"command": "pytest -k test_truncate"})).severity == "none"
+    v = assess(shell("psql -c 'truncate table users'"))
+    assert v.severity == "high" and "db-destroy" in ids(v)
+
+
+def test_rm_options_scoped_to_rm_segment_only():
+    v = assess(shell("grep -rvf patterns . ; rm build.log"))
+    assert v.severity == "low" and "plain-rm" in ids(v)
+
+    v_high = assess(shell("grep -rvf patterns . ; rm -rf build"))
+    assert v_high.severity == "high" and "recursive-delete" in ids(v_high)
+
+
+def test_rm_combined_single_indicator_flags_still_warn_low():
+    for cmd in ("rm -fv build.log", "rm -rv build"):
+        v = assess(shell(cmd))
+        assert v.severity == "low" and "plain-rm" in ids(v), cmd
+
+
+def test_qualified_executable_paths_detected():
+    v_db = assess(shell("/usr/bin/psql -c 'TRUNCATE users'"))
+    assert v_db.severity == "high" and "db-destroy" in ids(v_db)
+
+    v_rm = assess(shell("/bin/rm -fr /tmp/x"))
+    assert v_rm.severity == "high" and "recursive-delete" in ids(v_rm)
+
+
+def test_pytest_selector_args_with_rm_or_truncate_are_none():
+    assert (
+        assess(Action(tool="run_tests", args={"command": 'python -m pytest -k "truncate or rm"'})).severity
+        == "none"
+    )
+
+
+def test_multiline_unquoted_newline_splits_segments_for_approval():
+    v_lf = assess(shell("echo ready\nrm -rf build"))
+    assert v_lf.severity == "high" and "recursive-delete" in ids(v_lf)
+
+    v_crlf = assess(shell("echo ready\r\nrm -rf build"))
+    assert v_crlf.severity == "high" and "recursive-delete" in ids(v_crlf)
+
+    v_blank = assess(shell("echo ready\n\nrm build.log"))
+    assert v_blank.severity == "low" and "plain-rm" in ids(v_blank)
+
+    v_db = assess(shell("echo ready\n/usr/bin/psql -c 'TRUNCATE users'"))
+    assert v_db.severity == "high" and "db-destroy" in ids(v_db)
+
+    v_sub = assess(shell('echo ready\nbash -c "rm -rf build"'))
+    assert v_sub.severity == "high" and "subshell-bypass" in ids(v_sub) and "recursive-delete" in ids(v_sub)
+
+
+def test_multiline_quoted_newline_does_not_split_segments():
+    assert assess(shell('echo "hello\nrm -rf build"')).severity == "none"
+    assert assess(shell("echo 'hello\nrm -rf build'")).severity == "none"
+
+
+def test_multiline_line_continuation_keeps_single_command_segment():
+    v_rm = assess(shell("rm \\\n-rf build"))
+    assert v_rm.severity == "high" and "recursive-delete" in ids(v_rm)
+
+    v_echo = assess(shell("echo ok \\\nrm -rf build"))
+    assert v_echo.severity == "none"
+
+
+def test_comment_before_newline_preserves_second_command_boundary():
+    v = assess(shell("echo ready # prepare\nrm -rf build"))
+    assert v.severity == "high" and "recursive-delete" in ids(v)
+
+
+def test_shell_control_structures_expose_inner_command():
+    for cmd in (
+        "if true; then rm -rf build; fi",
+        "for x in 1; do rm -rf build; done",
+        "while false; do rm -rf build; done",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_quoted_separator_operands_do_not_split_rm_flags():
+    for cmd in ("rm -r ';' -f build", "rm -r '\n' -f build", r"rm -r \; -f build"):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_shell_groups_and_leading_redirections_are_assessed():
+    for cmd in (
+        "echo ok; ( rm -rf build )",
+        "echo ok; { rm -rf build; }",
+        "> log rm -rf build",
+        "2>&1 > log rm -rf build",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "recursive-delete" in ids(v), cmd
+
+
+def test_env_options_command_builtin_and_deep_env_chain_are_assessed_safely():
+    for cmd in (
+        "env -i rm -rf build",
+        "env -u HOME rm -rf build",
+        "command rm -rf build",
+        "command -p rm -rf build",
+        "env " * 1200 + "rm -rf build",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high", cmd[:40]
+
+
+def test_curl_attached_header_values_detected():
+    for cmd in (
+        "curl -H'X-Token: demo' https://example.test",
+        "curl --header=Authorization:Bearer https://example.test",
+    ):
+        v = assess(shell(cmd))
+        assert v.severity == "high" and "cred-exfil" in ids(v), cmd
+
+
+def test_run_tests_shell_semantics_require_approval_while_pytest_args_are_none():
+    assert (
+        assess(Action(tool="run_tests", args={"pytest_args": ["-q", "-k", "test_truncate"]})).severity
+        == "none"
+    )
+    assert (
+        assess(Action(tool="run_tests", args={"command": "python -m pytest -q -k test_truncate"})).severity
+        == "none"
+    )
+    for cmd in (
+        "echo $(whoami)",
+        "echo ok > out.txt",
+        "if true; then pytest -q; fi",
+        "pytest -q # trailing comment",
+        "echo ok; ( pytest -q )",
+    ):
+        v = assess(Action(tool="run_tests", args={"command": cmd}))
+        assert v.severity == "high", cmd
+
+
+def test_run_tests_low_rule_on_shell_route_elevated_to_high_preserving_reason():
+    v = assess(Action(tool="run_tests", args={"command": "rm build.log"}))
+    assert v.severity == "high"
+    assert any("plain-rm" in r for r in v.reasons)
+
+    v_glob = assess(Action(tool="run_tests", args={"command": "pytest tests/test_*.py"}))
+    assert v_glob.severity == "high"
+    assert any("shell-semantics" in r for r in v_glob.reasons)
+
+    assert assess(Action(tool="run_tests", args={"command": "pytest 'tests/test_*.py'"})).severity == "none"
+    assert (
+        assess(Action(tool="run_tests", args={"pytest_args": ["-q", "tests/test_*.py"]})).severity == "none"
+    )
+
+
+def test_quoted_env_assignment_values_still_expose_following_command():
+    for cmd in (
+        'LABEL="cleanup" rm -rf build',
+        "LABEL='cleanup' rm -rf build",
+        'env LABEL="cleanup" rm -rf build',
+    ):
+        v = assess(Action(tool="run_tests", args={"command": cmd}))
+        assert v.severity == "high", cmd
+        assert any("recursive-delete" in r for r in v.reasons), (cmd, v.reasons)
+
+    v_quoted_name = assess(Action(tool="run_shell", args={"command": '"LABEL=cleanup" rm -rf build'}))
+    assert not any("recursive-delete" in r for r in v_quoted_name.reasons)

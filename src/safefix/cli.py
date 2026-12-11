@@ -17,8 +17,10 @@ from uuid import uuid4
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from safefix.agent.protocol import TOOL_NAMES
 from safefix.agent.state import Budgets
@@ -56,8 +58,42 @@ def _hidden_input(prompt: str) -> str:
 
 
 def _fail(message: str) -> None:
-    console.print(f"[bold red]error:[/bold red] {message}")
+    console.print(f"[bold red]error:[/bold red] {escape(message)}")
     raise typer.Exit(code=1)
+
+
+def _discover_git_root(cwd: Path | None = None) -> Path | None:
+    """Walk up from cwd to find the enclosing Git repository root, if any."""
+    start = (cwd or Path.cwd()).resolve()
+    return next((path for path in (start, *start.parents) if (path / ".git").exists()), None)
+
+
+def _latest_run_dir(base: Path | None = None, *, cwd: Path | None = None) -> Path:
+    if base is not None:
+        search_roots = [base]
+        fallback = base / "demo"
+    else:
+        here = (cwd or Path.cwd()).resolve()
+        repo_root = _discover_git_root(here)
+        search_roots: list[Path] = []
+        if repo_root is not None:
+            search_roots.append(repo_root.parent / ".safefix-runs")
+            if repo_root != here:
+                search_roots.append(repo_root / ".safefix-runs")
+        search_roots.append(here / ".safefix-runs")
+        fallback = Path(".safefix-runs/demo")
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for root in search_roots:
+        resolved = root.resolve()
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        candidates.extend(p for p in resolved.iterdir() if p.is_dir() and (p / "outcome.json").is_file())
+    if candidates:
+        return max(candidates, key=lambda p: (p / "outcome.json").stat().st_mtime)
+    return fallback
 
 
 class ConsoleTrace:
@@ -164,8 +200,7 @@ def fix(
         _fail("use `safefix demo` for the demonstration mode")
     if repo is None:
         # Walk up from the cwd so runs work from a repo root OR a subdirectory.
-        cwd = Path.cwd()
-        root = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), None)
+        root = _discover_git_root()
         if root is None:
             _fail("run inside a Git repository or provide --repo")
         repo = str(root)
@@ -239,18 +274,25 @@ def fix(
     patch_path = report_dir / "patch.diff"
     patch_detail = str(patch_path) if outcome.patch else f"empty ({patch_path})"
     console.print(f"patch: {patch_detail}", markup=False, soft_wrap=True)
-    if outcome.failure_analysis:
-        console.print(outcome.failure_analysis, style="yellow", markup=False)
-    if outcome.halt_reason == "not_reproducible":
+    analysis_text = outcome.failure_analysis or ""
+    if analysis_text:
+        console.print(analysis_text, style="yellow", markup=False)
+    if outcome.halt_reason == "not_reproducible" and "--repro-command" not in analysis_text:
         console.print(
             "SafeFix needs a failing pytest case. Select one with --repro-command or commit a reproduction test."
         )
-    elif outcome.halt_reason in {"baseline_runner_error", "preparation_error"}:
+    elif (
+        outcome.halt_reason in {"baseline_runner_error", "preparation_error"}
+        and "--setup-command 'pip install" not in analysis_text
+    ):
         console.print(
             "Check the pytest command and project dependencies. If needed, explicitly supply "
             "--setup-command 'pip install --target .deps -r requirements.txt'."
         )
-    elif outcome.halt_reason == "sandbox_unavailable":
+    elif (
+        outcome.halt_reason == "sandbox_unavailable"
+        and "docker build -t safefix-sandbox:latest" not in analysis_text
+    ):
         console.print(
             "Start Docker and run 'docker build -t safefix-sandbox:latest .' in the SafeFix checkout."
         )
@@ -341,13 +383,13 @@ def report(run_dir: Path = typer.Argument(..., help="Run directory containing ou
     console.print(Panel(f"status: {data['status']}   halt: {data['halt_reason']}", title=str(run_dir)))
     table = Table("check", "passed", "detail")
     for c in data.get("verification", {}).get("checks", []):
-        table.add_row(c["name"], "yes" if c["passed"] else "NO", c["detail"][:80])
+        table.add_row(c["name"], "yes" if c["passed"] else "NO", Text(c["detail"][:80]))
     console.print(table)
     if data.get("failure_analysis"):
-        console.print(f"[yellow]{data['failure_analysis']}[/yellow]")
+        console.print(data["failure_analysis"], style="yellow", markup=False)
     patch = data.get("patch", "")
     if patch:
-        console.print(Panel(patch[:1500], title="patch (preview)"))
+        console.print(Panel(Text(patch[:1500]), title="patch (preview)"))
 
 
 @creds_app.command("set")
@@ -379,7 +421,13 @@ def creds_clear(file: Path = typer.Option(DEFAULT_CREDS, "--file")):
 
 
 @app.command()
-def ui(run_dir: Path = typer.Option(Path(".safefix-runs/demo"), "--run-dir")):
+def ui(
+    run_dir: Path | None = typer.Option(
+        None,
+        "--run-dir",
+        help="Run directory containing outcome.json (defaults to the latest .safefix-runs/ run).",
+    ),
+):
     """Optional Streamlit viewer for a recorded run (requires safefix[ui])."""
     try:
         import streamlit  # noqa: F401
@@ -389,9 +437,12 @@ def ui(run_dir: Path = typer.Option(Path(".safefix-runs/demo"), "--run-dir")):
     import subprocess
     import sys
 
+    resolved_dir = run_dir if run_dir is not None else _latest_run_dir()
     app_path = Path(__file__).parent / "ui_app.py"
-    console.print(f"launching Streamlit viewer for {run_dir}")
-    subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path), "--", str(run_dir)], check=False)
+    console.print(f"launching Streamlit viewer for {resolved_dir}", markup=False)
+    subprocess.run(
+        [sys.executable, "-m", "streamlit", "run", str(app_path), "--", str(resolved_dir)], check=False
+    )
 
 
 if __name__ == "__main__":

@@ -13,11 +13,6 @@ from pydantic import BaseModel, Field
 Role = Literal["system", "user", "assistant", "observation"]
 
 
-class Message(BaseModel):
-    role: Role
-    content: str
-
-
 class Action(BaseModel):
     """A single structured tool call emitted by the LLM (validated before dispatch)."""
 
@@ -34,6 +29,14 @@ class ToolCall(BaseModel):
 
     def to_action(self) -> Action:
         return Action(tool=self.name, args=self.arguments)
+
+
+class Message(BaseModel):
+    role: Role
+    content: str = ""
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class Observation(BaseModel):

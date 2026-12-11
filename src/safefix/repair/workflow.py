@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ from safefix.agent.loop import AgentLoop, LoopDeps
 from safefix.agent.prompt import build_system_prompt
 from safefix.agent.state import Budgets
 from safefix.feedback.classifier import FeedbackClassifier
+from safefix.feedback.jest_parser import JestParser
 from safefix.feedback.pytest_parser import PytestParser
 from safefix.llm.base import LLMProvider
 from safefix.memory.store import MemoryStore
@@ -61,6 +63,8 @@ class RepairTask:
     tool_names: list[str] | None = None
     preseed_context: bool = False
     include_baseline_feedback: bool = True
+    memory_dir: Path | None = None
+    native_tool_calling: bool = False
 
 
 class ExecSummary(BaseModel):
@@ -69,6 +73,52 @@ class ExecSummary(BaseModel):
     tail: str = ""
     classification: str | None = None
     failed_nodeids: list[str] = Field(default_factory=list)
+
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_JS_RUNNERS = {"npm", "npx", "yarn", "pnpm"}
+
+
+def _is_jest_entrypoint(command: str) -> bool:
+    """Detect Jest strictly from the command executable / subcommand entry point.
+
+    Note: current baseline reproduction and independent verification acceptance
+    scope is pytest (``run_pytest``); this selector only routes agent-loop test
+    feedback parsing when a Jest command is explicitly configured.
+    """
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        tokens = command.split()
+    i = 0
+    while i < len(tokens) and _ENV_ASSIGN_RE.match(tokens[i]):
+        i += 1
+    if i >= len(tokens):
+        return False
+    exe = tokens[i].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    rest = [t.lower() for t in tokens[i + 1 :]]
+    if exe in ("env",) and rest:
+        return _is_jest_entrypoint(" ".join(tokens[i + 1 :]))
+    if exe == "jest":
+        return True
+    if exe in _JS_RUNNERS and rest:
+        if rest[0] in ("jest", "test"):
+            return True
+        if rest[0] == "run" and len(rest) >= 2 and rest[1] in ("test", "jest"):
+            return True
+    return False
+
+
+def _select_feedback_classifier(test_command: str, repro_command: str | None) -> FeedbackClassifier:
+    """Pick the feedback parser from the test command's actual entry point.
+
+    Baseline/verifier acceptance currently targets pytest repositories; Jest
+    parsing is only enabled when the configured command invokes Jest directly.
+    """
+    cmd = repro_command or test_command
+    if _is_jest_entrypoint(cmd):
+        return FeedbackClassifier(JestParser())
+    return FeedbackClassifier(PytestParser())
 
 
 _BASELINE_CONTEXT_BYTES = 2048
@@ -289,14 +339,15 @@ async def _run_repair(
                 registry=registry,
                 workspace=ws.path,
                 approval=approval,
-                feedback=FeedbackClassifier(PytestParser()),
+                feedback=_select_feedback_classifier(task.test_command, task.repro_command),
                 budgets=task.budgets,
                 system_prompt=build_system_prompt(task.issue),
-                memory=MemoryStore(report_dir / "memory"),
+                memory=MemoryStore(task.memory_dir) if task.memory_dir is not None else None,
                 sink=FanOutSink(sinks),
                 executor=executor,
                 initial_context=initial_context,
                 git_dir=ws.git_dir,
+                native_tool_calling=task.native_tool_calling,
             )
         )
         result = await loop.run()

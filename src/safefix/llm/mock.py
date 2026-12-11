@@ -16,7 +16,7 @@ class ScriptedMock:
         self._sticky = sticky
         self._last: str | None = None
 
-    async def complete(self, messages: list[Message]) -> LLMResponse:
+    async def complete(self, messages: list[Message], tools: list[dict] | None = None) -> LLMResponse:
         if self._queue:
             self._last = self._queue.pop(0)
             return LLMResponse(text=self._last)

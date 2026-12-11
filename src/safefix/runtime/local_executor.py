@@ -28,9 +28,10 @@ class LocalTrustedExecutor:
     ) -> ExecResult:
         # b"" marks "no nonce": argv children get DEVNULL so the runner child's
         # stdin read sees EOF instead of blocking on inherited host stdin.
+        exe = sys.executable if argv and argv[0] == "python" else argv[0]
         return await self._execute(
             asyncio.create_subprocess_exec,
-            [sys.executable, *argv[1:]],
+            [exe, *argv[1:]],
             cwd,
             timeout,
             stdin=stdin if stdin else b"",
