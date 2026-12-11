@@ -76,7 +76,9 @@ def _match(tokens: list[str]) -> tuple[str, str, str] | None:
     def has(*needles: str) -> bool:
         return all(n in tokens for n in needles)
 
-    short_flags = "".join(t[1:] for t in tokens if len(t) > 1 and t.startswith("-") and not t.startswith("--"))
+    short_flags = "".join(
+        t[1:] for t in tokens if len(t) > 1 and t.startswith("-") and not t.startswith("--")
+    )
     has_r = "r" in short_flags or "--recursive" in tokens
     has_f = "f" in short_flags or "--force" in tokens
 

@@ -256,12 +256,18 @@ def fix(
         console.print(
             "SafeFix needs a failing pytest case. Select one with --repro-command or commit a reproduction test."
         )
-    elif outcome.halt_reason in {"baseline_runner_error", "preparation_error"} and "--setup-command" not in analysis_text:
+    elif (
+        outcome.halt_reason in {"baseline_runner_error", "preparation_error"}
+        and "--setup-command" not in analysis_text
+    ):
         console.print(
             "Check the pytest command and project dependencies. If needed, explicitly supply "
             "--setup-command 'pip install --target .deps -r requirements.txt'."
         )
-    elif outcome.halt_reason == "sandbox_unavailable" and "docker build -t safefix-sandbox:latest" not in analysis_text:
+    elif (
+        outcome.halt_reason == "sandbox_unavailable"
+        and "docker build -t safefix-sandbox:latest" not in analysis_text
+    ):
         console.print(
             "Start Docker and run 'docker build -t safefix-sandbox:latest .' in the SafeFix checkout."
         )
@@ -392,7 +398,9 @@ def creds_clear(file: Path = typer.Option(DEFAULT_CREDS, "--file")):
 @app.command()
 def ui(
     run_dir: Path | None = typer.Option(
-        None, "--run-dir", help="Run directory containing outcome.json (defaults to the latest .safefix-runs/ run)."
+        None,
+        "--run-dir",
+        help="Run directory containing outcome.json (defaults to the latest .safefix-runs/ run).",
     ),
 ):
     """Optional Streamlit viewer for a recorded run (requires safefix[ui])."""
