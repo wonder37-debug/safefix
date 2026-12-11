@@ -404,3 +404,82 @@ def test_ui_discovery_supports_legacy_demo_and_explicit_run_dir(tmp_path, monkey
     res_explicit = runner.invoke(app, ["ui", "--run-dir", str(explicit)])
     assert res_explicit.exit_code == 0, res_explicit.output
     assert Path(launched[-1][-1]).resolve() == explicit.resolve()
+
+
+def test_preparation_error_still_prints_setup_hint_when_stderr_mentions_flag(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+    from safefix.repair.workflow import RepairOutcome
+
+    repo = materialize_fixture("paginate", tmp_path / "repo")
+    script = tmp_path / "script.json"
+    script.write_text("[]", encoding="utf-8")
+
+    async def run(task, **kwargs):
+        return RepairOutcome(
+            status="failed",
+            halt_reason="preparation_error",
+            failure_analysis="trusted preparation failed (exit 2): unknown option: --setup-command",
+        )
+
+    monkeypatch.setattr(cli_mod, "run_repair", run)
+    result = runner.invoke(
+        app,
+        [
+            "fix",
+            "--repo",
+            str(repo),
+            "--issue",
+            "bug",
+            "--mode",
+            "mock",
+            "--script",
+            str(script),
+            "--report-dir",
+            str(tmp_path / "out"),
+        ],
+        terminal_width=200,
+    )
+    assert result.exit_code == 2
+    flat = " ".join(result.output.split())
+    assert "--setup-command 'pip install --target .deps -r requirements.txt'" in flat
+
+
+def test_preparation_error_avoids_duplicate_setup_hint_when_guidance_present(tmp_path, monkeypatch):
+    import safefix.cli as cli_mod
+    from safefix.repair.workflow import RepairOutcome
+
+    repo = materialize_fixture("paginate", tmp_path / "repo")
+    script = tmp_path / "script.json"
+    script.write_text("[]", encoding="utf-8")
+
+    async def run(task, **kwargs):
+        return RepairOutcome(
+            status="failed",
+            halt_reason="preparation_error",
+            failure_analysis=(
+                "Dependencies missing. Run with "
+                "--setup-command 'pip install --target .deps -r requirements.txt'."
+            ),
+        )
+
+    monkeypatch.setattr(cli_mod, "run_repair", run)
+    result = runner.invoke(
+        app,
+        [
+            "fix",
+            "--repo",
+            str(repo),
+            "--issue",
+            "bug",
+            "--mode",
+            "mock",
+            "--script",
+            str(script),
+            "--report-dir",
+            str(tmp_path / "out"),
+        ],
+        terminal_width=200,
+    )
+    assert result.exit_code == 2
+    flat = " ".join(result.output.split())
+    assert flat.count("--setup-command 'pip install --target .deps -r requirements.txt'") == 1

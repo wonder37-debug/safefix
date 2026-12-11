@@ -283,7 +283,7 @@ def fix(
         )
     elif (
         outcome.halt_reason in {"baseline_runner_error", "preparation_error"}
-        and "--setup-command" not in analysis_text
+        and "--setup-command 'pip install" not in analysis_text
     ):
         console.print(
             "Check the pytest command and project dependencies. If needed, explicitly supply "
